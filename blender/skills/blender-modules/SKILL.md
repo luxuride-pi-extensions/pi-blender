@@ -95,12 +95,12 @@ Accept: silhouette reads as a robot torso in a front render; no floating geometr
 When done run blender_branch_run {workspace, moduleName: "body", render: true} and report in <20 lines (objects created, exit status, what render.png shows). No source code in the report.
 ```
 
-## Example brief (critic)
+## Example brief (script runner)
 
 ```
 You are a Blender script runner. You own execution for this workspace; the workers only author scripts.
 Workspace: outputs/robot
-Queue, in order: [{module: "body", owns: ["robot_body"]}, {module: "head", owns: ["robot_head"]}, {module: "arm_l", owns: ["robot_arm_l"]}]
+Queue, in order: [{module: "body", owns: ["robot_body"]}, {module: "head", owns: ["robot_head"]}, {module: "arm-l", owns: ["robot_arm_l"]}]
 Record the scene with blender_scene_info {categories: ["objects"]} first, run each module with blender_module_run in the order given, and diff the scene after each run. Report contamination, do not repair it.
 ```
 

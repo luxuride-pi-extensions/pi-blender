@@ -4,28 +4,32 @@ import type { BlenderSavedView, SaveViewOptions, SaveViewResult } from "./types.
 import { getStringRecordValue, nowIso } from "./utils.js";
 import { loadWorkspaceManifest, updateManifest } from "./workspace.js";
 
+const FORBIDDEN_VIEW_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 export async function blenderSaveView(options: SaveViewOptions): Promise<SaveViewResult> {
+	const name = options.name.trim();
+	if (name.length === 0) {
+		throw new Error("Saved view name must be a non-empty string.");
+	}
+	if (FORBIDDEN_VIEW_KEYS.has(name)) {
+		throw new Error(`Invalid saved view name "${options.name}".`);
+	}
 	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
 	let cameraObjectName: string | null = null;
 	let cameraSettingsName: string | null = null;
 
 	if (options.source === "active-camera") {
-		const captureCameraName = options.camera_name?.trim() || options.name;
+		const captureCameraName = options.camera_name?.trim() || name;
 		try {
 			const captureResult = await requestLiveBlenderCapture({
 				blendPath: manifest.blendPath,
-				viewName: options.name,
+				viewName: name,
 				cameraObjectName: captureCameraName,
 				signal: options.signal,
 			});
 			cameraObjectName = captureResult.cameraObjectName;
 			cameraSettingsName = captureResult.cameraSettingsName;
 		} catch (error) {
-			// "active-camera" photographs the live UI, so with no window open
-			// there is no camera to capture FROM -- not a camera to be searched
-			// for. Reporting nothing beats writing a manifest entry bound to a
-			// camera that was never created, because every later render through
-			// that view would then be silently wrong.
 			if (!(error instanceof NoWatchWindowError)) throw error;
 			return {
 				workspacePath: manifest.workspacePath,
@@ -54,17 +58,14 @@ export async function blenderSaveView(options: SaveViewOptions): Promise<SaveVie
 	}
 
 	const savedView: BlenderSavedView = {
-		name: options.name,
+		name,
 		cameraObjectName,
 		cameraSettingsName: cameraSettingsName ?? undefined,
 		source: options.source,
 		savedAt: nowIso(),
 	};
-	// Merge into the manifest on disk rather than writing back this snapshot:
-	// resolving a camera can take a background scene read, and a module run
-	// that finished in the meantime must not be clobbered.
 	await updateManifest(manifest.manifestPath, (current) => {
-		current.savedViews[options.name] = savedView;
+		current.savedViews[name] = savedView;
 	});
 
 	return {

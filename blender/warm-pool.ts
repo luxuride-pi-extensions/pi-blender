@@ -6,8 +6,10 @@ import { getBridgeAssetsDir } from "../config.js";
 const RESPONSE_PREFIX = "__PI_WARM__";
 
 interface WarmWorker {
+	key: string;
 	child: ChildProcessWithoutNullStreams;
 	pending: {
+		id: string;
 		resolve: (result: WarmJobResult) => void;
 		reject: (error: Error) => void;
 		timer: NodeJS.Timeout;
@@ -78,6 +80,10 @@ function workerLimit(): number {
 	return Number.isFinite(configured) && configured > 0 ? Math.floor(configured) : 25;
 }
 
+function workerKey(command: string, args: string[]): string {
+	return `${command}\0${args.join("\0")}`;
+}
+
 function spawnWorker(
 	command: string,
 	args: string[],
@@ -89,7 +95,7 @@ function spawnWorker(
 		cwd,
 		stdio: ["pipe", "pipe", "pipe"],
 	});
-	const worker: WarmWorker = { child, pending: null, buffer: "", jobs: 0 };
+	const worker: WarmWorker = { key: workerKey(command, args), child, pending: null, buffer: "", jobs: 0 };
 	child.stdout.setEncoding("utf-8");
 	child.stderr.setEncoding("utf-8");
 	child.stdout.on("data", (chunk: string) => {
@@ -97,31 +103,44 @@ function spawnWorker(
 		const lines = worker.buffer.split("\n");
 		worker.buffer = lines.pop() ?? "";
 		for (const line of lines) {
-			if (!line.startsWith(RESPONSE_PREFIX) || !worker.pending) continue;
+			const prefixIndex = line.indexOf(RESPONSE_PREFIX);
+			if (prefixIndex === -1 || !worker.pending) continue;
 			const pending = worker.pending;
+			let response: {
+				id?: string;
+				code: number;
+				stdout: string;
+				stderr: string;
+				pid: number;
+			};
+			try {
+				response = JSON.parse(line.slice(prefixIndex + RESPONSE_PREFIX.length)) as typeof response;
+			} catch (error) {
+				worker.pending = null;
+				clearTimeout(pending.timer);
+				pending.reject(error instanceof Error ? error : new Error(String(error)));
+				continue;
+			}
+			if (response.id !== undefined && response.id !== pending.id) continue;
 			worker.pending = null;
 			clearTimeout(pending.timer);
 			worker.jobs += 1;
-			try {
-				const response = JSON.parse(line.slice(RESPONSE_PREFIX.length)) as {
-					code: number;
-					stdout: string;
-					stderr: string;
-					pid: number;
-				};
-				pending.resolve({
-					...response,
-					stderr: `${response.stderr}${pending.output}`.trim(),
-					reused: worker.jobs > 1,
-				});
-			} catch (error) {
-				pending.reject(error instanceof Error ? error : new Error(String(error)));
-			}
+			pending.resolve({
+				code: response.code,
+				stdout: response.stdout,
+				stderr: `${response.stderr}${pending.output}`.trim(),
+				pid: response.pid,
+				reused: worker.jobs > 1,
+			});
 		}
 	});
 	child.stderr.on("data", (chunk: string) => {
 		if (worker.pending) worker.pending.output += chunk;
 	});
+	const dropWorker = () => {
+		live.delete(worker);
+		idle = idle.filter((entry) => entry !== worker);
+	};
 	// Death between idle.pop() and the write is a supported case; without these
 	// listeners Node raises an unhandled 'error' and the caller's promise never
 	// settles.
@@ -133,10 +152,25 @@ function spawnWorker(
 		pending.reject(error);
 	};
 	child.stdin.on("error", (error) => failPending(error instanceof Error ? error : new Error(String(error))));
-	child.on("error", (error) => failPending(error));
+	child.on("error", (error) => {
+		dropWorker();
+		failPending(error);
+	});
+	child.on("close", (code, signal) => {
+		dropWorker();
+		if (worker.pending) {
+			const pending = worker.pending;
+			worker.pending = null;
+			clearTimeout(pending.timer);
+			pending.reject(
+				new Error(
+					`Blender warm worker exited before answering (code ${code ?? "null"}, signal ${signal ?? "none"}).${pending.output.trim() ? `\n${pending.output.trim()}` : ""}`,
+				),
+			);
+		}
+	});
 	child.on("exit", (code, signal) => {
-		live.delete(worker);
-		idle = idle.filter((entry) => entry !== worker);
+		dropWorker();
 		if (worker.pending) {
 			const pending = worker.pending;
 			worker.pending = null;
@@ -162,11 +196,15 @@ async function acquire(
 	onSpawn?: (pid: number) => void,
 ): Promise<WarmWorker> {
 	cwd = resolvePath(cwd);
-	const worker = idle.pop();
-	if (worker) {
-		reused += 1;
-		if (worker.child.pid) onSpawn?.(worker.child.pid);
-		return worker;
+	const key = workerKey(command, args);
+	for (let i = idle.length - 1; i >= 0; i -= 1) {
+		const candidate = idle[i];
+		if (candidate && candidate.key === key) {
+			idle.splice(i, 1);
+			reused += 1;
+			if (candidate.child.pid) onSpawn?.(candidate.child.pid);
+			return candidate;
+		}
 	}
 	return spawnWorker(command, args, cwd, onSpawn);
 }
@@ -181,6 +219,11 @@ function release(worker: WarmWorker, healthy: boolean): void {
 }
 
 export async function runWarmJob(options: WarmJobOptions): Promise<WarmJobResult> {
+	if (options.signal?.aborted) {
+		throw options.signal.reason instanceof Error
+			? options.signal.reason
+			: new Error("Blender warm job aborted.");
+	}
 	const worker = await acquire(options.command, options.args, options.cwd, options.onSpawn);
 	const id = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 	const timeoutMs = options.timeoutMs ?? 300_000;
@@ -193,24 +236,41 @@ export async function runWarmJob(options: WarmJobOptions): Promise<WarmJobResult
 		cwd: resolvePath(options.cwd),
 	};
 	return new Promise<WarmJobResult>((resolve, reject) => {
+		let settled = false;
+		let timer: NodeJS.Timeout | undefined;
 		const cleanup = (healthy: boolean) => {
+			if (settled) return;
+			settled = true;
+			if (timer) clearTimeout(timer);
 			options.signal?.removeEventListener("abort", onAbort);
 			setReferenced(worker, false);
 			release(worker, healthy);
 		};
 		const onAbort = () => {
+			if (settled) return;
 			worker.pending = null;
 			cleanup(false);
-			worker.child.kill("SIGKILL");
+			try {
+				worker.child.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
 			reject(new Error("Blender warm job aborted."));
 		};
-		const timer = setTimeout(() => {
+		timer = setTimeout(() => {
+			if (settled) return;
 			worker.pending = null;
 			cleanup(false);
-			worker.child.kill("SIGKILL");
+			try {
+				worker.child.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
 			reject(new Error(`Blender warm job timed out after ${timeoutMs} ms.`));
 		}, timeoutMs);
+		timer.unref();
 		worker.pending = {
+			id,
 			resolve: (result) => {
 				cleanup(result.code === 0);
 				resolve(result);

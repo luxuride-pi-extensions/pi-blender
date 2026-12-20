@@ -154,6 +154,6 @@ test("the live module path reports the camera options it ignored", async () => {
 	// A live run keeps the session camera. The warning is the only signal that a
 	// declaration did nothing, so the wiring is pinned rather than assumed.
 	const source = readFileSync(new URL("../blender/module.ts", import.meta.url), "utf8");
-	assert.match(source, /warnings:\s*liveCameraWarning\(options\)/);
+	assert.match(source, /warnings\s*=\s*\[\.\.\.\(liveCameraWarning\(options\)/);
 	assert.match(source, /headless path only; this live run used the session camera/);
 });

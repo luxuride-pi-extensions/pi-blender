@@ -106,7 +106,7 @@ result = {
 
 if payload.get("includeUv", False):
     for obj in bpy.data.objects:
-        if obj.type != "MESH":
+        if obj.type != "MESH" or obj.data is None:
             continue
         layers = []
         for uv in obj.data.uv_layers:
@@ -129,7 +129,7 @@ if payload.get("includeUv", False):
 
 if payload.get("includeArmatures", False):
     for obj in bpy.data.objects:
-        if obj.type != "ARMATURE":
+        if obj.type != "ARMATURE" or obj.data is None:
             continue
         armature = obj.data
         bones = []
@@ -149,10 +149,10 @@ if payload.get("includeArmatures", False):
 
 if payload.get("includeTextures", False):
     for mat in bpy.data.materials:
-        if not mat.use_nodes:
+        if not mat.use_nodes or mat.node_tree is None:
             continue
         for node in mat.node_tree.nodes:
-            if node.type != "IMAGE":
+            if node.type != "TEX_IMAGE":
                 continue
             img = node.image
             if img is None:
@@ -186,12 +186,12 @@ if payload.get("includePaintSettings", False):
             "activeMaterial": mat.name if mat else None,
             "imageTextureNodes": [],
         }
-        if mat is not None and mat.use_nodes:
+        if mat is not None and mat.use_nodes and mat.node_tree is not None:
             for node in mat.node_tree.nodes:
-                if node.type == "IMAGE" and node.image is not None:
+                if node.type == "TEX_IMAGE" and node.image is not None:
                     paint["imageTextureNodes"].append(node.name)
         # vertex color layers on active mesh
-        if active_obj.type == "MESH":
+        if active_obj.type == "MESH" and active_obj.data is not None:
             paint["colorAttributes"] = [
                 {"name": ca.name, "domain": getattr(ca, "domain", None)}
                 for ca in active_obj.data.color_attributes
@@ -271,10 +271,8 @@ if payload.get("includeUnits", True):
         "scaleLength": scale_length,
         "lengthUnit": str(unit_settings.length_unit),
         "massUnit": str(getattr(unit_settings, "mass_unit", "NONE")),
-        # What one Blender unit actually measures. With system "NONE" this is
-        # still meaningful: it is the scale factor relative to a metre, and
-        # system "NONE" just means the user has not declared a unit.
-        "oneUnitInMeters": 1.0 / scale_length if scale_length else None,
+        # In Blender, scale_length is already meters per Blender unit (e.g. 0.01 for cm).
+        "oneUnitInMeters": scale_length if scale_length > 0 else None,
     }
 
 if payload.get("includeRenderSettings", True):
@@ -283,7 +281,7 @@ if payload.get("includeRenderSettings", True):
         "resolutionX": int(scene.render.resolution_x),
         "resolutionY": int(scene.render.resolution_y),
         "resolutionPercentage": int(scene.render.resolution_percentage),
-        "samples": int(getattr(scene.cycles, "samples", 0)),
+        "samples": int(getattr(scene.cycles, "samples", 0)) if hasattr(scene, "cycles") else 0,
         "camera": scene.camera.name if scene.camera else None,
         "filmTransparent": bool(scene.render.film_transparent),
         "viewTransform": scene.view_settings.view_transform,

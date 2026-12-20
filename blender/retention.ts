@@ -10,13 +10,13 @@
  * a critic may still be reading. Pruning is an explicit, dry-run-first call.
  */
 
-import { lstat, readdir, rm, rmdir, stat } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { realpathSync } from "node:fs";
+import { lstat, readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseCritiqueLog } from "./ranking.js";
 import { markBranchRetired, planBlendStorage } from "./blend-storage.js";
 import type { BlenderWorkspaceManifest, WorkspacePruneResult } from "./types.js";
-import { getWorkspaceCritiqueLogPath, loadWorkspaceManifest } from "./workspace.js";
-import { readFile } from "node:fs/promises";
+import { getWorkspaceCritiqueLogPath, loadWorkspaceManifest, readManifest } from "./workspace.js";
 
 const DEFAULT_KEEP_ITERATIONS = 2;
 
@@ -28,9 +28,24 @@ interface FileEntry {
 	kind?: "render" | "checkpoint" | "branch";
 }
 
+function canonicalPath(targetPath: string): string {
+	const abs = resolve(targetPath);
+	try {
+		return realpathSync(abs);
+	} catch {
+		try {
+			return join(realpathSync(dirname(abs)), relative(dirname(abs), abs));
+		} catch {
+			return abs;
+		}
+	}
+}
+
 /** True when `path` resolves inside `root`; a symlink out of the tree is not. */
 function isInside(root: string, path: string): boolean {
-	const rel = relative(root, path);
+	const realRoot = canonicalPath(root);
+	const realPath = canonicalPath(path);
+	const rel = relative(realRoot, realPath);
 	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
@@ -187,10 +202,26 @@ export async function blenderWorkspacePrune(options: {
 	const totalBytes = [...candidates, ...unlisted, ...blendEntries].reduce((total, entry) => total + entry.bytes, 0);
 	if (options.signal?.aborted) throw new Error("Pruning was cancelled before anything was removed.");
 	if (!dryRun) {
+		const latest = await readManifest(manifest.manifestPath);
+		const liveBranches = new Set(
+			(latest?.branchRuns ?? [])
+				.filter(
+					(run) =>
+						run.status === "running" ||
+						run.status === "staged" ||
+						run.status === "blocked" ||
+						run.status === "unchanged",
+				)
+				.map((run) => run.branchPath),
+		);
+		const removedBranches: string[] = [];
 		for (const entry of [...candidates, ...unlisted, ...blendEntries]) {
+			if (entry.kind === "branch" && liveBranches.has(entry.path)) continue;
+			if (!isInside(manifest.workspacePath, entry.path)) continue;
 			await rm(entry.path, { force: true });
+			if (entry.kind === "branch") removedBranches.push(entry.path);
 		}
-		await markBranchRetired(manifest.manifestPath, blendPlan.branches.map((entry) => entry.path));
+		await markBranchRetired(manifest.manifestPath, removedBranches);
 		for (let iteration = 0; iteration <= cutoff; iteration += 1) {
 			// rmdir, not rm -r: a protected render can live in an old iteration,
 			// and removing the directory would delete it with the rest.

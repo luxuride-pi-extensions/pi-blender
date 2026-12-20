@@ -22,6 +22,7 @@ Neither an agent nor a server operator should over-trust or under-trust these bo
 | - blender_geometry_probe, blender_image_probe,                                |
 |   blender_session_context, blender_scene_info                                 |
 | - Build BVHs, cast rays, sample PNG buffers, read coordinates; never save     |
+|   `.blend` files (writes measurement JSON sidecars into the workspace).       |
 +-------------------------------------------------------------------------------+
 | Layer 3: Unguarded Authoring Paths (execute & module runs)                    |
 | - blender_execute_python, blender_module_run, blender_branch_run              |
@@ -35,7 +36,7 @@ Neither an agent nor a server operator should over-trust or under-trust these bo
 `blender_read_only_python` runs inline Python scripts against a live or headless Blender instance to compute ad-hoc measurements (e.g. raycasting or querying custom vertex attributes) without authoring permanent scene changes.
 
 #### Enforcement Mechanism
-Enforced inside the Blender Python process via `blender/readonly_guard.py` by monkeypatching the objects a script reaches through:
+Enforced inside the Blender Python process via `blender/readonly_guard.py` (shipped in `@luxuride-pi/blender-bridge`, GPL-3.0) by monkeypatching the objects a script reaches through:
 1. **`bpy.ops`**: Mutating operator namespaces (`object`, `mesh`, `curve`, `armature`, `transform`, `outliner`, etc.) are intercepted with proxy callables that raise `ReadOnlyViolation`.
 2. **Window Manager Save & Quit Ops**: `bpy.ops.wm.save_mainfile`, `save_as_mainfile`, `save_homefile`, `recover`, `open_mainfile`, and `read_homefile` are blocked.
 3. **`bpy.data` and Data Collections**:
@@ -123,7 +124,7 @@ When using probe tools, callers must be aware of geometric measurement limits wh
 
 | Tool / Path | Layer | Enforcement Mechanism | What It Prevents | What It Does NOT Prevent | Safety Strategy |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `blender_read_only_python` | Layer 1 | In-process Python monkeypatching (`blender/readonly_guard.py`) | Accidental `bpy` scene mutations, datablock deletions, file saves | Filesystem reads/writes (`os`, `open`), unlisted `bpy` APIs | Denylist guard; returns `refused: true`. Not a sandbox. |
+| `blender_read_only_python` | Layer 1 | In-process Python monkeypatching (`blender/readonly_guard.py` in `@luxuride-pi/blender-bridge`) | Accidental `bpy` scene mutations, datablock deletions, file saves | Filesystem reads/writes (`os`, `open`), unlisted `bpy` APIs | Denylist guard; returns `refused: true`. Excluded from default MCP surface unless opted in. |
 | `blender_geometry_probe` | Layer 2 | Read-only by construction | Scene/file mutations, iteration claims | Numerical ray parity limits on coincident planes | Pure measurement; read `coincidentSurface` instead of `deepestPenetration`. |
 | `blender_image_probe` | Layer 2 | Read-only by construction | Any Blender modification (runs in Node.js) | Incorrect background parameter choices | Safe analytical tool. |
 | `blender_session_context` | Layer 2 | Read-only by construction | Scene/file mutations | Does not prevent human GUI modifications | Truth for present-tense UI state. |
@@ -173,36 +174,50 @@ annotations: {
    Annotating `blender_read_only_python` as `readOnlyHint: true` would falsely assure client permission gates and CI security policies that execution has no side effects. The honest disposition is `readOnlyHint: false`.
 
 2. **Why `destructiveHint: false`**:
-   Within the Blender scene graph itself, mutating `bpy` operations are refused by the bridge with `refused: true`. It does not overwrite `model.blend` or discard scene state.
+   Within the Blender scene graph itself, mutating `bpy` operations are refused by the bridge with `refused: true`. It does not overwrite `model.blend` or discard scene state. On the standalone MCP server, `blender_read_only_python` is **excluded by default** and requires explicit opt-in via `allowPython: true`, `PI_BLENDER_MCP_ALLOW_PYTHON=1`, or the `"blender.author"` bundle.
 
 ---
 
-### Complete tool annotations matrix
+### Complete tool annotations matrix (39 tools)
 
 | Tool Name | readOnlyHint | destructiveHint | idempotentHint | openWorldHint | Notes |
 |:---|:---:|:---:|:---:|:---:|:---|
-| `blender_workspace_init` | `false` | `false` | `true` | `true` | Initializes workspace files; auto-opens in live Blender session. |
-| `blender_execute_python` | `false` | `true` | `false` | `true` | Mutates scene in live Blender session and updates `model.blend`. |
-| `blender_session_context` | `true` | `false` | `true` | `true` | Reads live UI state (selection, mode, open blend). |
-| `blender_scene_info` | `false` | `false` | `true` | `false` | Reads saved `model.blend` on disk headlessly **and writes `scene-info.json` into the iteration directory**, so it is not read-only. `destructiveHint: false` because it never touches the blend file. |
-| `blender_save_view` | `false` | `false` | `true` | `true` | Captures viewport/camera view and writes to manifest. |
-| `blender_render` | `false` | `false` | `false` | `true` | Renders viewport or background; writes render image files. |
-| `blender_module_run` | `false` | `true` | `false` | `true` | Mutates workspace module and `model.blend` in live/headless Blender. |
+| `blender_add_reference` | `false` | `false` | `false` | `true` | Copies a local reference or downloads an allowed CC0 URL into `<workspace>/references/` and updates manifest. |
+| `blender_blockout_generate` | `false` | `false` | `false` | `true` | Imports a local blockout or runs ComfyUI generation; records provenance in `manifest.blockouts`. |
+| `blender_branch_apply` | `false` | `true` | `false` | `true` | Merges staged branch runs into `model.blend` and reloads live UI. |
 | `blender_branch_run` | `false` | `true` | `false` | `false` | Headless execution against isolated private `branch.blend`; workspace-file-only. |
-| `blender_branch_apply` | `false` | `true` | `false` | `true` | Merges staged branch into `model.blend` and reloads live UI. |
-| `blender_module_revert` | `false` | `true` | `false` | `true` | Reverts `model.blend` checkpoint and reloads live UI, discarding unsaved edits. |
-| `blender_workspace_prune` | `false` | `true` | `false` | `false` | Removes old iteration renders; dry run unless `dryRun: false`; never deletes copied references or the newest/critique render. |
-| `blender_set_mode` | `false` | `false` | `true` | `true` | Switches viewport mode (OBJECT, EDIT, SCULPT, etc.) in live UI. |
-| `blender_log_critique` | `false` | `false` | `false` | `false` | Appends critique entry to `critique.log`; workspace-file-only. |
-| `blender_rank_assets` | `true` | `false` | `true` | `false` | Reads and ranks `critique.log`; workspace-file-only. |
-| `blender_iteration_state` | `true` | `false` | `true` | `false` | Queries manifest and critique history; workspace-file-only. |
-| `blender_record_iteration_fact` | `false` | `false` | `true` | `false` | Records measured fact in manifest; workspace-file-only. |
-| `blender_export_asset` | `false` | `false` | `false` | `false` | Headless export to glb/gltf/obj/stl. Read-only w.r.t `model.blend`, but it **creates files at a caller-supplied `outputDir`**, which is an unrestricted filesystem write. |
-| `blender_add_reference` | `false` | `false` | `false` | `false` | Copies reference image to workspace directory and updates manifest. |
 | `blender_bridge_status` | `true` | `false` | `true` | `true` | Inspects live Blender bridge and process status. |
-| `blender_geometry_probe` | `false` | `false` | `true` | `true` | Non-mutating BVH measurements, but **writes `geometry-probe.json`** into the iteration directory. `destructiveHint: false` because the scene is untouched. |
-| `blender_image_probe` | `false` | `false` | `true` | `false` | Pixel measurements on a rendered PNG; **writes `image-probe.json`** into the iteration directory. |
-| `blender_read_only_python` | `false` | `false` | `false` | `true` | Guards `bpy` in live scene, but has un-sandboxed filesystem access. |
-| `blender_montage` | `false` | `false` | `false` | `true` | Multi-angle orbit/interior renders tiled to disk; interacts with live session. |
-| `blender_compare` | `false` | `false` | `false` | `true` | Side-by-side generational comparison renders; interacts with live session. |
-| `blender_job_cancel` | `false` | `false` | `true` | `true` | Cancels a deferred job; aborts its Blender process and withdraws a queued live request best effort. Completed/failed jobs are rejected. |
+| `blender_build_advance` | `false` | `false` | `true` | `false` | Advances manual build-contract stage (`intake`, `planned`, `finalized`) in the manifest. |
+| `blender_build_status` | `true` | `false` | `true` | `false` | Reads the build contract's current stage and history from the manifest. |
+| `blender_compare` | `false` | `false` | `false` | `true` | Side-by-side generational comparison renders; interacts with live session when open. |
+| `blender_execute_python` | `false` | `true` | `false` | `true` | Mutates scene in live Blender session and updates `model.blend`. |
+| `blender_export_asset` | `false` | `false` | `false` | `false` | Headless export to glb/gltf/obj/stl; creates files under validated `outputDir`. |
+| `blender_focus_view` | `false` | `false` | `true` | `true` | Moves the live Blender viewport camera to frame objects or a view. |
+| `blender_geometry_probe` | `false` | `false` | `true` | `true` | Non-mutating BVH measurements; writes `geometry-probe.json` sidecar into the iteration directory. |
+| `blender_get_python_api_docs` | `true` | `false` | `true` | `false` | Reads bundled Blender Python API reference docs; read-only. |
+| `blender_image_probe` | `false` | `false` | `true` | `false` | Pixel measurements on a PNG; writes `image-probe.json` sidecar into the iteration directory. |
+| `blender_import_asset` | `false` | `true` | `false` | `false` | Checkpoints and imports an external 3D asset into `model.blend` headlessly. |
+| `blender_iteration_state` | `true` | `false` | `true` | `false` | Queries manifest and critique history; workspace-file-only. |
+| `blender_job_cancel` | `false` | `true` | `true` | `false` | Cancels a deferred job, aborting its local process or withdrawing a queued request. |
+| `blender_job_status` | `true` | `false` | `true` | `false` | Queries status and result of a deferred background job. |
+| `blender_log_critique` | `false` | `false` | `false` | `false` | Appends critique entry to `critique.log`; workspace-file-only. |
+| `blender_module_revert` | `false` | `true` | `false` | `true` | Reverts `model.blend` checkpoint and reloads live UI, discarding unsaved edits. |
+| `blender_module_run` | `false` | `true` | `false` | `true` | Mutates workspace module and `model.blend` in live or headless Blender. |
+| `blender_montage` | `false` | `false` | `false` | `true` | Multi-angle orbit/interior renders tiled to disk; interacts with live session when open. |
+| `blender_object_detail` | `true` | `false` | `true` | `false` | Reads detailed mesh/material/modifier metrics from disk headlessly. |
+| `blender_rank_assets` | `true` | `false` | `true` | `false` | Reads and ranks `critique.log`; workspace-file-only. |
+| `blender_read_only_python` | `false` | `false` | `false` | `true` | Guards `bpy` in live scene, but has un-sandboxed filesystem access. Opt-in on MCP. |
+| `blender_record_iteration_fact` | `false` | `false` | `true` | `false` | Records measured fact in manifest; workspace-file-only. |
+| `blender_reference_search` | `true` | `false` | `true` | `true` | Searches external CC0 reference catalogues (Poly Haven, ambientCG). |
+| `blender_render` | `false` | `false` | `false` | `true` | Renders viewport or background; writes render image files. |
+| `blender_save_view` | `false` | `false` | `true` | `true` | Captures viewport/camera view and writes to manifest. |
+| `blender_scene_info` | `false` | `false` | `true` | `false` | Reads `model.blend` headlessly and writes `scene-info.json` sidecar into the iteration directory. |
+| `blender_search_api_docs` | `true` | `false` | `true` | `false` | Searches bundled Blender Python API reference docs; read-only. |
+| `blender_search_manual_docs` | `true` | `false` | `true` | `false` | Searches bundled Blender manual docs; read-only. |
+| `blender_session_context` | `true` | `false` | `true` | `true` | Reads live UI state (selection, mode, open blend). |
+| `blender_set_mode` | `false` | `false` | `true` | `true` | Switches viewport mode (OBJECT, EDIT, SCULPT, etc.) in live UI. |
+| `blender_switch_workspace` | `false` | `false` | `true` | `true` | Switches the active workspace in the live Blender session. |
+| `blender_usage_guess` | `true` | `false` | `true` | `false` | Infers likely asset usage profile from scene geometry headlessly. |
+| `blender_window_layout` | `false` | `false` | `false` | `true` | Captures or applies live Blender window layout state. |
+| `blender_workspace_init` | `false` | `false` | `true` | `true` | Initializes workspace files; auto-opens in live Blender session when open. |
+| `blender_workspace_prune` | `false` | `true` | `true` | `false` | Removes old iteration renders/checkpoints/applied branches; dry run unless `dryRun: false`. |

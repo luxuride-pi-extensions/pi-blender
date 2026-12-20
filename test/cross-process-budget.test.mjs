@@ -155,7 +155,7 @@ test("runBlenderProcess takes and announces a slot", async () => {
 	// The primitive is only useful if every headless spawn goes through it, and
 	// that wiring is invisible to the admission tests above.
 	const source = readFileSync(new URL("../blender/utils.ts", import.meta.url), "utf8");
-	assert.match(source, /const slot = await acquireHeadlessSlot\(budget\.effective/);
-	assert.match(source, /claimHeadlessSlot\(slot, pid\)/);
+	assert.match(source, /(?:const\s+)?slot\s*=\s*await acquireHeadlessSlot\(budget\.effective/);
+	assert.match(source, /claimHeadlessSlot\((?:activeS|s)lot, (?:result\.)?pid\)/);
 	assert.match(source, /releaseHeadlessSlot\(slot\)/);
 });

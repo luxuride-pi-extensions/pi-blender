@@ -151,6 +151,13 @@ function samePath(a, b) {
  */
 function ensureTypebox() {
 	const link = join(REPO_ROOT, "node_modules", "typebox");
+	if (isSymlink(link) && !existsSync(link)) {
+		if (CHECK_ONLY) {
+			report("typebox resolvable", false, "node_modules/typebox is a dangling symlink; run without --check to repair");
+			return;
+		}
+		rmSync(link, { force: true });
+	}
 	if (existsSync(link)) {
 		let where = "in place";
 		if (isSymlink(link)) {
@@ -181,6 +188,7 @@ function ensureTypebox() {
 		return;
 	}
 	mkdirSync(join(REPO_ROOT, "node_modules"), { recursive: true });
+	if (isSymlink(link)) rmSync(link, { force: true });
 	symlinkSync(target, link);
 	report("typebox resolvable", true, `node_modules/typebox -> pi ${release}`, { repaired: true });
 }
@@ -241,8 +249,10 @@ function checkTodoProvider() {
 function checkBlender() {
 	const configured = process.env.BLENDER_PATH?.trim();
 	if (configured) {
-		const command = configured.split(/\s+/).find(Boolean);
-		const ok = spawnSync(command, ["--version"], { encoding: "utf-8", timeout: 15_000 }).status === 0;
+		const [command, ...cmdArgs] = existsSync(configured)
+			? [configured]
+			: configured.split(/\s+/).filter(Boolean);
+		const ok = spawnSync(command, [...cmdArgs, "--version"], { encoding: "utf-8", timeout: 15_000 }).status === 0;
 		report("Blender resolvable", ok, `BLENDER_PATH=${configured}${ok ? "" : " (did not run --version)"}`);
 		return;
 	}
@@ -268,11 +278,11 @@ function checkBlender() {
 		return;
 	}
 
-	report(
-		"Blender resolvable",
-		false,
-		"no Blender found. Set BLENDER_PATH, install org.blender.Blender via flatpak, or put blender on PATH. This is not fatal for setup — the extension only needs Blender when a task starts.",
-	);
+	if (!QUIET) {
+		console.log(
+			"warn   Blender resolvable — no Blender found. Set BLENDER_PATH, install org.blender.Blender via flatpak, or put blender on PATH. This is not fatal for setup — the extension only needs Blender when a task starts.",
+		);
+	}
 }
 
 console.log(CHECK_ONLY ? "pi-blender setup check (read-only)" : "pi-blender setup");

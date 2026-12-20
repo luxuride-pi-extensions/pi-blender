@@ -99,6 +99,7 @@ export function isHeartbeatPidAlive(bridgeDir: string = getBlenderBridgeDir()): 
  * which is exactly what a Blender launched outside this session looks like.
  */
 export function pidIsRunning(pid: number): boolean {
+	if (!Number.isInteger(pid) || pid <= 0) return false;
 	try {
 		process.kill(pid, 0);
 		return true;

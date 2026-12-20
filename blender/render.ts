@@ -215,10 +215,11 @@ async function executeRender(options: RenderOptions): Promise<RenderResult> {
 	// Merge into the manifest on disk rather than writing back this snapshot:
 	// a module run or execute-python that finished while this render was
 	// rendering must not have its iteration/moduleRuns clobbered.
+	const recordedView = fellBackToBackground && view === "current-view" ? "active-camera" : view;
 	await updateManifest(manifest.manifestPath, (current) => {
 		current.renderOutputs.push({
 			path: renderPayload.outputPath,
-			view,
+			view: recordedView,
 			iteration,
 			createdAt: new Date().toISOString(),
 		});
@@ -231,7 +232,7 @@ async function executeRender(options: RenderOptions): Promise<RenderResult> {
 		outputPath: renderPayload.outputPath,
 		logPath,
 		outputName,
-		view,
+		view: recordedView,
 		cameraName: renderPayload.cameraName,
 		// What the build actually used, which can differ from the request when
 		// the requested identifier is not in this Blender's enum. Reporting the

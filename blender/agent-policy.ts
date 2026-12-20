@@ -299,7 +299,7 @@ export function validateCapabilityBundles(input: CapabilityBundleValidationInput
 
 	for (const [role, profile] of Object.entries(profiles)) {
 		for (const [capability, tools] of Object.entries(profile)) {
-			const bundle = bundles[capability];
+			const bundle = Object.hasOwn(bundles, capability) ? bundles[capability] : undefined;
 			if (!bundle) {
 				issues.push({
 					kind: "unknown-capability",
@@ -323,7 +323,9 @@ export function validateCapabilityBundles(input: CapabilityBundleValidationInput
 
 /** The capability slices a role owns, as `name (tool, tool)` clauses. */
 export function describeAgentCapabilities(agentName: string): string {
-	const profile = AGENT_CAPABILITY_PROFILES[agentName] ?? {};
+	const profile = Object.hasOwn(AGENT_CAPABILITY_PROFILES, agentName)
+		? AGENT_CAPABILITY_PROFILES[agentName] ?? {}
+		: {};
 	const clauses = CAPABILITY_BUNDLE_NAMES.filter((name) => (profile[name] ?? []).length > 0).map(
 		(name) => `${name} (${(profile[name] ?? []).join(", ")})`,
 	);
@@ -333,13 +335,19 @@ export function describeAgentCapabilities(agentName: string): string {
 /** Tools that write files under the workspace rather than a Blender scene. */
 export function blenderToolRefusal(agentName: string | null, toolName: string): string | null {
 	if (agentName === null || !toolName.startsWith("blender_")) return null;
-	const allowed = AGENT_TOOL_BUNDLES[agentName];
+	const trimmed = agentName.trim();
+	const normalized = trimmed.toLowerCase();
+	const allowed = Object.hasOwn(AGENT_TOOL_BUNDLES, trimmed)
+		? AGENT_TOOL_BUNDLES[trimmed]
+		: Object.hasOwn(AGENT_TOOL_BUNDLES, normalized)
+			? AGENT_TOOL_BUNDLES[normalized]
+			: undefined;
 	if (!allowed) {
 		// A user-defined agent may opt into a Blender tool in its own tools:
 		// line; only our own roles are guaranteed to have a bundle.
-		if (!agentName.startsWith("blender-")) return null;
+		if (!normalized.startsWith("blender-")) return null;
 		return `Agent "${agentName}" has no Blender capability bundle, so ${toolName} is refused. Add the role and its tools to blender/agent-policy.ts and to the agent's own tools: line.`;
 	}
 	if (allowed.includes(toolName)) return null;
-	return `Agent "${agentName}" cannot call ${toolName}. Its capability bundles are: ${describeAgentCapabilities(agentName)}. Ask the manager for a role that owns this stage, or report the missing capability instead of working around it.`;
+	return `Agent "${agentName}" cannot call ${toolName}. Its capability bundles are: ${describeAgentCapabilities(Object.hasOwn(AGENT_TOOL_BUNDLES, trimmed) ? trimmed : normalized)}. Ask the manager for a role that owns this stage, or report the missing capability instead of working around it.`;
 }

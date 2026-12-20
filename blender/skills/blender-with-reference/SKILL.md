@@ -14,7 +14,7 @@ Workflow:
 4. Carry the describer's cues — silhouette, proportion, material, lighting — into each worker's brief.
 5. Keep those cues visible in your plan.
 6. If the user is framing a comparison manually or referring to the currently selected object or current view, follow the `blender-live-state` skill before choosing a target and viewpoint.
-7. When viewpoint matters, have the worker update its agent-managed evaluation camera in its module script before execution, or capture a user-set viewport with `blender_save_view`. Better view alignment makes critique and iteration much more reliable.
+7. When viewpoint matters, delegate camera alignment and saved-view capture to `blender-camera-aligner` (neither the manager nor the default worker holds `blender_save_view`), or configure the evaluation camera object inside the module script before execution. Better view alignment makes critique and iteration much more reliable.
 8. Render and compare the result against the references after significant changes.
 9. When critiquing a create/edit iteration, include reference mismatch details in the `issues` the critic logs to `blender_log_critique`, and use its `viewAdequacy` judgment to record when the current render view is too weak for a fair reference comparison.
 
@@ -38,6 +38,6 @@ Rules:
 - Live state rules: see the `blender-live-state` skill. Use the authoritative block for this turn only; never infer current selection or viewpoint from history.
 - If a reference must be compared against the live viewpoint, resolve the viewpoint first (live block, else `blender_session_context`), then render.
 - Keep the same explicit `workspace` throughout the full iteration loop.
-- Do not change user-created views or cameras just to match a reference. Have the worker create a new agent-owned saved view/camera when a better comparison angle is needed.
-- If the user does not specify a render view, workers may manage agent-owned evaluation views and refine them across iterations so the render perspective better matches the reference or exposes important mismatches.
+- Do not change user-created views or cameras just to match a reference. Delegate saved-view alignment to `blender-camera-aligner` or add a dedicated camera object inside the module script when a better comparison angle is needed.
+- If the user does not specify a render view, headless runs use `cameraProfile`/`cameraShots` and `blender-camera-aligner` refines saved evaluation views when renders show poor framing or miss important mismatches.
 - If the user specifies a render view or camera, treat it as locked unless the user explicitly asks you to change it.

@@ -7,8 +7,8 @@ tool-by-tool usage reference.
 ## Layout
 
 ```
-index.ts            extension entry (39 tools + /blender command + skills + prompt injection, launches Blender when /blender runs or a blender_* tool is used)
-launch.ts           BLENDER_PATH resolution (argv-aware) + detached live-bridge launch (on first blender_* use, + 15s liveness supervisor in the root session only)
+index.ts            extension entry (39 tools + /blender + /blender-watch commands + skills + prompt injection; /blender runs headless by default, /blender-watch opens the live UI)
+launch.ts           BLENDER_PATH resolution (argv-aware) + detached live-bridge launch (explicit via /blender-watch, + 15s liveness supervisor in the root session only)
 config.ts           assets/bridge/temp dir resolution (XDG cache based)
 core/exec.ts        execCommand stand-in (argv spawn, no shell)
 blender/            module from packages/coding-agent/src/blender/ (+ set-mode, paint scene-info categories, module run/revert)
@@ -82,17 +82,16 @@ instead of the skill. Parameter descriptions keep a short selector too.
    session that never engages Blender therefore creates no directory under the
    bridge root and enumerates no neighbours. Both steps are also idempotent:
    the claim happens once per process, so `/new` never rewrites `startedAt`.
-5. **Launch** — Blender is NOT launched at pi/session start. It launches
-   when the user engages Blender: the `/blender` command calls
-   `ensureLiveBridgeLaunchedForce()`, and any `blender_*` tool call
-   triggers the lazy `ensureLiveBridgeLaunched()` path in
-   `blender/bridge.ts`. Both check the bridge heartbeat before spawning, so
-   a UI that is already running — including one started by a different pi
-   process — is never duplicated on the same bridge dir; a UI closed just
-   before (heartbeat gone) is still relaunched. As defence in depth,
-   `live-bridge.py` claims each request with an atomic rename before
-   executing it, so even two pollers can never run one request twice.
-   `PI_BLENDER_NO_UI=1` still opts out entirely.
+5. **Launch** — Blender is NOT launched at pi/session start and `/blender`
+   does NOT auto-open a window. Interactive work runs headlessly by default
+   via `blender_branch_run` / `blender_branch_apply` and headless probes.
+   The user explicitly opens a watch window with `/blender-watch` (which calls
+   `requestWatchWindowLaunch()`). `ensureLiveBridgeLaunched()` only relaunches
+   when a watch window is already authorized, and checks the bridge heartbeat
+   before spawning so a UI that is already running is never duplicated on the
+   same bridge dir. As defence in depth, `live-bridge.py` claims each request
+   with an atomic rename before executing it, so even two pollers can never
+   run one request twice. `PI_BLENDER_NO_UI=1` still opts out entirely.
    The 15 s **liveness supervisor that restarts a closed UI runs only in the
    root session** (`launch.ts` `startBridgeSupervisor`, gated on
    `PI_SUBAGENT_CHILD` — the same discriminator the shutdown guard in
@@ -715,7 +714,7 @@ Start pi in any project dir. The extension:
   it does not export — the deliverable is `model.blend`),
   `blender-script-runner` (serializes module runs and audits them for
   cross-module contamination) and `blender-merger` (one-shot join of the
-  finished parts). Three more run the other pipeline, for briefs that are a
+  finished parts). Four more run the other pipeline, for briefs that are a
   SPACE rather than a model: `blender-composition-planner` (plans the rooms on
   paper BEFORE anything is built -- purpose, entry and path, fixed elements with
   conflicts marked rather than resolved -- because a sofa across a corridor is a
@@ -817,7 +816,7 @@ For development from a clone:
 ```bash
 git clone <this repo's URL>
 cd pi-blender
-npm install
+npm install --legacy-peer-deps
 npm run setup
 ```
 
@@ -826,7 +825,7 @@ npm run setup
 ```text
 ok     extension symlink — ~/.pi/agent/extensions/pi-blender -> <clone>
 ok     typebox resolvable — node_modules/typebox (pi 0.87.1)
-ok     agent definitions — 9 in sync in ~/.pi/agent/agents
+ok     agent definitions — 10 in sync in ~/.pi/agent/agents
 ok     todo provider for the manager prompt — @juicesharp/rpiv-todo
 ok     Blender resolvable — flatpak org.blender.Blender (autodetected)
 ```
@@ -858,18 +857,22 @@ a machine that configures Blender later is not blocked here.
 npm run check:setup     # read-only: reports problems, repairs nothing, exit 1 on any
 ```
 
-The `blender` CI job runs six headless suites against a portable Blender
+The `blender` CI job runs thirteen headless suites against a portable Blender
 4.2.3 build, cached by version: probes, object detail, compare baselines,
-import/export, scene health and scene stats. It checks out `pi-manager-core`
-with `CONSUMER_TOKEN`, because five of the six import `config.ts`. To run the
-same suites locally, the probe suite needs `blender` on `PATH` (it does not
-read `BLENDER_PATH`); the others accept either channel. Then:
+import/export, scene health, scene stats, usage guess, shading snippets,
+warm pool, modeling snippets, sculpt strokes, sculpt topology, and image probe.
+It checks out `pi-manager-core` with `CONSUMER_TOKEN` because the suites import
+`config.ts`. To run the same suites locally:
 
 ```bash
 node --test --test-reporter=spec \
   test/blender-probes.test.mjs test/object-detail.test.mjs \
   test/compare-baseline.test.mjs test/import-asset.test.mjs \
-  test/scene-health.test.mjs test/scene-stats.test.mjs
+  test/scene-health.test.mjs test/scene-stats.test.mjs \
+  test/usage-guess.test.mjs test/shading-snippets.test.mjs \
+  test/warm-pool.test.mjs test/modeling-snippets.test.mjs \
+  test/sculpt-strokes.test.mjs test/sculpt-topology.test.mjs \
+  test/image-probe.test.mjs
 ```
 
 Expect roughly 6–10 minutes against the job's 20-minute cap. The suites skip

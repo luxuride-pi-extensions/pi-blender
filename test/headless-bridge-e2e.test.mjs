@@ -22,8 +22,8 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { loadTs } from "./paths.mjs";
@@ -54,9 +54,11 @@ const launch = await load("launch.ts");
  *
  * which is a missing mkdir, not a missing Blender and not a failing assertion.
  */
-const BRIDGE_DIR = join(homedir(), ".cache", "pi-blender-nowindow-");
-mkdirSync(BRIDGE_DIR, { recursive: true });
-process.env.PI_BLENDER_BRIDGE_DIR = mkdtempSync(BRIDGE_DIR);
+const BRIDGE_PREFIX = join(homedir(), ".cache", "pi-blender-nowindow-");
+mkdirSync(dirname(BRIDGE_PREFIX), { recursive: true });
+const BRIDGE_DIR = mkdtempSync(BRIDGE_PREFIX);
+process.env.PI_BLENDER_BRIDGE_DIR = BRIDGE_DIR;
+after(() => rmSync(BRIDGE_DIR, { recursive: true, force: true }));
 
 async function blenderAvailable() {
 	try {

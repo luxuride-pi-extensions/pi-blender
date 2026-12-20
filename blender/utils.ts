@@ -1,9 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { access, open, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { isAbsolute, join, resolve } from "node:path";
+import { randomBytes, randomUUID } from "node:crypto";
+import { access, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { basename, join, resolve } from "node:path";
 import { getBlenderAssetsDir, getBlenderBridgeDir, getBlenderTempDir } from "../config.js";
 import { parseLockHolderPid, pidIsRunning } from "./liveness.js";
-import { reclaimLockIfUnchanged } from "./lock-reclaim.js";
+import { publishLockAtomically, reclaimLockIfUnchanged } from "./lock-reclaim.js";
 import { execCommand } from "../core/exec.js";
 import { resolveBlenderArgv } from "../launch.js";
 import { ParallelRunGate, resolveRunBudget } from "./concurrency.js";
@@ -83,21 +83,18 @@ export function createWorkspaceId(): string {
 	const pad = (value: number) => String(value).padStart(2, "0");
 	return `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}_${pad(now.getHours())}${pad(
 		now.getMinutes(),
-	)}${pad(now.getSeconds())}`;
+	)}${pad(now.getSeconds())}_${randomBytes(2).toString("hex")}`;
 }
 
 export function normalizeWorkspacePath(cwd: string, workspace?: string): string {
 	if (!workspace || workspace.trim().length === 0) {
 		return resolve(cwd, "outputs", createWorkspaceId());
 	}
-	if (isAbsolute(workspace)) {
-		return workspace;
-	}
 	return resolve(cwd, workspace);
 }
 
 export function normalizeUserPath(cwd: string, filePath: string): string {
-	return isAbsolute(filePath) ? filePath : resolve(cwd, filePath);
+	return resolve(cwd, filePath);
 }
 
 export async function fileExists(filePath: string): Promise<boolean> {
@@ -146,8 +143,8 @@ export async function cleanupTempFile(filePath: string): Promise<void> {
 export function parseJsonBlock<T>(stdout: string): T {
 	const startMarker = "__PI_BLENDER_JSON_START__";
 	const endMarker = "__PI_BLENDER_JSON_END__";
-	const start = stdout.indexOf(startMarker);
-	const end = stdout.indexOf(endMarker);
+	const start = stdout.lastIndexOf(startMarker);
+	const end = start === -1 ? -1 : stdout.indexOf(endMarker, start + startMarker.length);
 	if (start === -1 || end === -1 || end <= start) {
 		throw new Error(`Failed to parse Blender JSON output.\n\n${stdout}`);
 	}
@@ -218,16 +215,18 @@ export async function runBlenderProcess(options: {
 		console.warn(`[pi-blender] ${clampWarning}`);
 	}
 
-	// The session-wide slot comes first: a worker whose tree already holds the
-	// budget waits here instead of admitting its own private copy of it. The
-	// in-process gate below then orders the remaining local callers.
-	const slot = await acquireHeadlessSlot(budget.effective, { signal: options.signal });
-	const release = await headlessGate().acquire();
+	// In-process gate first (abortable, avoids holding a cross-process slot idle
+	// while queued locally), then the session-wide slot so a worker tree cannot
+	// exceed the machine ceiling across processes.
+	const release = await headlessGate().acquire(options.signal);
+	let slot: Awaited<ReturnType<typeof acquireHeadlessSlot>> | null = null;
 	// Leased after the slot and after the spawn, so what gets counted is a
 	// process that exists. The lease is the diagnostic count; the slot is what
 	// actually admits the run across processes.
 	let leasedPid: number | null = null;
 	try {
+		slot = await acquireHeadlessSlot(budget.effective, { signal: options.signal });
+		const activeSlot = slot;
 		if (warmPoolEnabled()) {
 			const result = await runWarmJob({
 				command,
@@ -241,13 +240,13 @@ export async function runBlenderProcess(options: {
 				signal: options.signal,
 				onSpawn: (pid) => {
 					leasedPid = pid;
-					claimHeadlessSlot(slot, pid);
+					claimHeadlessSlot(activeSlot, pid);
 					acquireRunLease(pid, options.label);
 				},
 			});
 			if (leasedPid === null) {
 				leasedPid = result.pid;
-				claimHeadlessSlot(slot, result.pid);
+				claimHeadlessSlot(activeSlot, result.pid);
 				acquireRunLease(result.pid, options.label);
 			}
 			return { stdout: result.stdout, stderr: result.stderr, code: result.code };
@@ -257,7 +256,7 @@ export async function runBlenderProcess(options: {
 			timeout: options.timeoutMs,
 			onSpawn: (pid) => {
 				leasedPid = pid;
-				claimHeadlessSlot(slot, pid);
+				claimHeadlessSlot(activeSlot, pid);
 				acquireRunLease(pid, options.label);
 			},
 		});
@@ -269,8 +268,8 @@ export async function runBlenderProcess(options: {
 		};
 	} finally {
 		if (leasedPid !== null) releaseRunLease(leasedPid);
+		if (slot !== null) releaseHeadlessSlot(slot);
 		release();
-		releaseHeadlessSlot(slot);
 	}
 }
 
@@ -384,10 +383,22 @@ export function getStringRecordValue(record: Record<string, unknown>, key: strin
 }
 
 export function normalizeRenderOutputName(name?: string): string {
-	if (!name || name.trim().length === 0) {
+	const trimmed = name?.trim() ?? "";
+	if (trimmed.length === 0) {
 		return `render${DEFAULT_RENDER_EXTENSION}`;
 	}
-	return name.endsWith(DEFAULT_RENDER_EXTENSION) ? name : `${name}${DEFAULT_RENDER_EXTENSION}`;
+	if (
+		trimmed.includes("\0") ||
+		trimmed.includes("/") ||
+		trimmed.includes("\\") ||
+		trimmed === "." ||
+		trimmed === ".." ||
+		trimmed.includes("..") ||
+		basename(trimmed) !== trimmed
+	) {
+		throw new Error(`Invalid render outputName "${name}". Use a plain filename without path separators or "..".`);
+	}
+	return trimmed.endsWith(DEFAULT_RENDER_EXTENSION) ? trimmed : `${trimmed}${DEFAULT_RENDER_EXTENSION}`;
 }
 
 export function getBundledBlenderSkillsDir(): string {
@@ -435,73 +446,68 @@ export async function acquireBridgeLock(options?: {
 	const startedAt = Date.now();
 
 	while (true) {
-		try {
-			// wx = exclusive create; fails when the lock already exists.
-			const handle = await open(lockPath, "wx");
-			await handle.writeFile(
-				JSON.stringify({ pid: process.pid, label: options?.label ?? null, acquiredAt: nowIso() }),
-				"utf-8",
-			);
-			await handle.close();
+		const payload = JSON.stringify({
+			pid: process.pid,
+			token: randomUUID(),
+			label: options?.label ?? null,
+			acquiredAt: nowIso(),
+		});
+		const acquired = await publishLockAtomically(lockPath, payload);
+		if (acquired) {
 			return {
 				waitedMs: Date.now() - startedAt,
 				release: async () => {
-					await rm(lockPath, { force: true });
+					await reclaimLockIfUnchanged(lockPath, payload);
 				},
 			};
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code;
-			if (code !== "EEXIST") {
-				throw error;
-			}
-
-			// Reclaim a lock whose holder is gone at any age, or a pre-pid lock
-			// that has aged out. A lock with a readable pid is never taken on age
-			// alone: this lock is documented to be held for minutes (a render
-			// alone allows 360s), so an mtime rule would interleave two requests
-			// against the one live UI it exists to serialize.
-			let reclaimable = false;
-			let observed = "";
-			try {
-				const stats = await stat(lockPath);
-				// Read the bytes once and derive the pid from them. A stat plus a
-				// separate pid read would be two looks at a path that can be
-				// replaced between them, and the reclaim below compares against
-				// exactly what was read here.
-				observed = await readFile(lockPath, "utf-8");
-				const holderPid = parseLockHolderPid(observed);
-				reclaimable =
-					holderPid === null
-						? Date.now() - stats.mtimeMs > LIVE_BRIDGE_LOCK_STALE_MS
-						: !pidIsRunning(holderPid);
-			} catch {
-				// The holder released it between the failed create and this stat.
-				continue;
-			}
-			if (reclaimable) {
-				await reclaimLockIfUnchanged(lockPath, observed);
-				continue;
-			}
-
-			if (Date.now() >= deadline) {
-				// Name the holder. A module run can hold the lock for minutes
-				// (a render alone allows 360s), so a caller blocked here is
-				// almost always queued behind a concurrent module, not facing
-				// a dead bridge. Reporting only the path made that look like a
-				// timeout instead of "wait your turn", which is how a parallel
-				// spawn turned into a silent failure.
-				const holder = await readBridgeLock();
-				let who = "";
-				if (holder) {
-					const holderName = holder.label ? `"${holder.label}"` : "another request";
-					who = ` It is held by ${holderName} (pid ${holder.pid ?? "unknown"}), held for ${Math.round(holder.ageMs / 1000)}s.`;
-				}
-				throw new Error(
-					`Timed out after ${Math.round((Date.now() - startedAt) / 1000)}s waiting for the live Blender bridge lock (${lockPath}).${who} The live Blender UI is ONE mutable session and serializes every request, so concurrent work queues rather than running in parallel. If you are running several modules or subagents at once, run them one at a time and await each before starting the next; do not retry in a tight loop, and do not start a second module while one is in flight.`,
-				);
-			}
-			await delay(LIVE_BRIDGE_POLL_MS, options?.signal);
 		}
+
+		// Reclaim a lock whose holder is gone at any age, or a pre-pid lock
+		// that has aged out. A lock with a readable pid is never taken on age
+		// alone: this lock is documented to be held for minutes (a render
+		// alone allows 360s), so an mtime rule would interleave two requests
+		// against the one live UI it exists to serialize.
+		let reclaimable = false;
+		let observed = "";
+		try {
+			const stats = await stat(lockPath);
+			// Read the bytes once and derive the pid from them. A stat plus a
+			// separate pid read would be two looks at a path that can be
+			// replaced between them, and the reclaim below compares against
+			// exactly what was read here.
+			observed = await readFile(lockPath, "utf-8");
+			const holderPid = parseLockHolderPid(observed);
+			reclaimable =
+				holderPid === null
+					? Date.now() - stats.mtimeMs > LIVE_BRIDGE_LOCK_STALE_MS
+					: !pidIsRunning(holderPid);
+		} catch {
+			// The holder released it between the failed create and this stat.
+			continue;
+		}
+		if (reclaimable) {
+			await reclaimLockIfUnchanged(lockPath, observed);
+			continue;
+		}
+
+		if (Date.now() >= deadline) {
+			// Name the holder. A module run can hold the lock for minutes
+			// (a render alone allows 360s), so a caller blocked here is
+			// almost always queued behind a concurrent module, not facing
+			// a dead bridge. Reporting only the path made that look like a
+			// timeout instead of "wait your turn", which is how a parallel
+			// spawn turned into a silent failure.
+			const holder = await readBridgeLock();
+			let who = "";
+			if (holder) {
+				const holderName = holder.label ? `"${holder.label}"` : "another request";
+				who = ` It is held by ${holderName} (pid ${holder.pid ?? "unknown"}), held for ${Math.round(holder.ageMs / 1000)}s.`;
+			}
+			throw new Error(
+				`Timed out after ${Math.round((Date.now() - startedAt) / 1000)}s waiting for the live Blender bridge lock (${lockPath}).${who} The live Blender UI is ONE mutable session and serializes every request, so concurrent work queues rather than running in parallel. If you are running several modules or subagents at once, run them one at a time and await each before starting the next; do not retry in a tight loop, and do not start a second module while one is in flight.`,
+			);
+		}
+		await delay(LIVE_BRIDGE_POLL_MS, options?.signal);
 	}
 }
 

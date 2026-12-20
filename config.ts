@@ -249,7 +249,7 @@ function describeBridgeCandidates(): string[] {
 	candidates.push(join(parent, "pi-blender-bridge"), join(parent, "blender-bridge"));
 
 	// 3. Installed as a pi package in its own right (git: installs land here).
-	const extensionsDir = join(homedir(), ".pi", "agent", "extensions");
+	const extensionsDir = join(core.getPiAgentDir(), "extensions");
 	candidates.push(join(extensionsDir, "blender-bridge"), join(extensionsDir, "pi-blender-bridge"));
 
 	return candidates;
@@ -442,10 +442,15 @@ export function writeInstanceFile(): void {
 	writeFileSync(ownersTemp, JSON.stringify(record), "utf-8");
 	renameSync(ownersTemp, ownersPath);
 
+	// Subagent child processes share INSTANCE_ID with the root process. Write
+	// only our per-pid record when a root instance.json already exists so a
+	// short-lived child does not overwrite the root pid in instance.json.
 	const path = join(dir, "instance.json");
-	const tempPath = join(dir, `instance.${process.pid}.tmp`);
-	writeFileSync(tempPath, JSON.stringify(record), "utf-8");
-	renameSync(tempPath, path);
+	if (process.env.PI_SUBAGENT_CHILD !== "1" || !existsSync(path)) {
+		const tempPath = join(dir, `instance.${process.pid}.tmp`);
+		writeFileSync(tempPath, JSON.stringify(record), "utf-8");
+		renameSync(tempPath, path);
+	}
 }
 
 /**
@@ -456,9 +461,8 @@ export function writeInstanceFile(): void {
 const ensuredTempDirs = new Set<string>();
 
 export function getBlenderTempDir(): string {
-	const dir = process.env.PI_BLENDER_TMP_DIR?.trim()
-		? process.env.PI_BLENDER_TMP_DIR
-		: join(xdgCacheHome(), "pi-blender", "tmp");
+	const raw = process.env.PI_BLENDER_TMP_DIR?.trim();
+	const dir = raw ? core.expandUserPath(raw) : join(xdgCacheHome(), "pi-blender", "tmp");
 	// mkdirSync is a blocking syscall on a path reached from async tool code,
 	// on every temp script. The directory only needs creating once per process;
 	// if something removes it later, the next write surfaces the error rather

@@ -14,7 +14,7 @@
  * probe.mjs for why escaping the cache is the whole problem.
  */
 
-import { test } from "node:test";
+import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -24,14 +24,22 @@ import { fileURLToPath } from "node:url";
 
 const PROBE = fileURLToPath(new URL("./probe.mjs", import.meta.url));
 
+const scratchDirs = [];
+after(() => {
+	for (const dir of scratchDirs) rmSync(dir, { recursive: true, force: true });
+});
+
 /** A scratch XDG cache root, so nothing here reads or writes the real one. */
 function scratchCache() {
-	return mkdtempSync(join(tmpdir(), "pi-blender-test-"));
+	const dir = mkdtempSync(join(tmpdir(), "pi-blender-test-"));
+	scratchDirs.push(dir);
+	return dir;
 }
 
 /** A bridge package layout under a scratch root, or one missing a script. */
 function scratchBridgePackage({ scripts = ["live-bridge.py", "blank-bootstrap.py"] } = {}) {
 	const dir = mkdtempSync(join(tmpdir(), "pi-blender-bridge-pkg-"));
+	scratchDirs.push(dir);
 	mkdirSync(join(dir, "blender"), { recursive: true });
 	for (const name of scripts) writeFileSync(join(dir, "blender", name), "# staged\n");
 	return dir;

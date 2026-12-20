@@ -59,9 +59,17 @@ export async function computeSilhouetteIoU(
 	referencePath: string,
 	options: SilhouetteIoUOptions = {},
 ): Promise<SilhouetteIoUResult> {
-	const grid = normalizeGrid(options.grid);
 	const renderImage = await readImage(renderPath, "render");
 	const referenceImage = await readImage(referencePath, "reference");
+	return computeSilhouetteIoUFromImages(renderImage, referenceImage, options);
+}
+
+function computeSilhouetteIoUFromImages(
+	renderImage: { path: string; image: DecodedImage },
+	referenceImage: { path: string; image: DecodedImage },
+	options: SilhouetteIoUOptions = {},
+): SilhouetteIoUResult {
+	const grid = normalizeGrid(options.grid);
 	const renderSide = splitForeground(
 		renderImage.image,
 		"render",
@@ -107,7 +115,7 @@ export async function computeSilhouetteIoU(
 	}
 
 	const aspectRatio =
-		renderSummary.aspect !== null && referenceSummary.aspect !== null
+		renderSummary.aspect !== null && referenceSummary.aspect !== null && referenceSummary.aspect > 0
 			? round(renderSummary.aspect / referenceSummary.aspect, 3)
 			: null;
 	const aspectMismatch =
@@ -183,17 +191,27 @@ export async function measureReferenceCompleteness(options: {
 	const views: Record<string, SilhouetteIoUMeasured> = {};
 	const warnings: string[] = [];
 	const skipped: string[] = [];
+	// Pre-read and decode the reference image once across all views rather than
+	// re-reading and re-inflating it per panel.
+	let cachedReference: { path: string; image: DecodedImage } | undefined;
+	try {
+		cachedReference = await readImage(options.referencePath, "reference");
+	} catch (error) {
+		for (const view of options.views) {
+			warnings.push(`Silhouette IoU for view "${view.name}" was not measured: ${(error as Error).message}`);
+		}
+		return { completeness: null, views, warnings };
+	}
 	for (const view of options.views) {
 		try {
-			const result = await computeSilhouetteIoU(view.path, options.referencePath, options);
+			const renderImage = await readImage(view.path, "render");
+			const result = computeSilhouetteIoUFromImages(renderImage, cachedReference, options);
 			if (!result.measured) {
 				skipped.push(result.reason);
 				continue;
 			}
 			views[view.name] = result;
 		} catch (error) {
-			// A panel that failed to render is not a shape finding, so it is named
-			// and skipped rather than scored as zero.
 			warnings.push(`Silhouette IoU for view "${view.name}" was not measured: ${(error as Error).message}`);
 		}
 	}

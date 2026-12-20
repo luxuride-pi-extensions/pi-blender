@@ -270,6 +270,8 @@ export interface BlenderBranchRunRecord {
 	 * touched nothing and drop its work at apply time.
 	 */
 	touchedMaterials: string[];
+	applyMaterials?: string[];
+	removedMaterials?: string[];
 	/** Images whose pixels changed, for materials this run touched. */
 	applyImages?: string[];
 	addedObjects: string[];
@@ -463,6 +465,8 @@ export interface BranchRunResult {
 	stderr: string;
 	touchedObjects: string[];
 	touchedMaterials: string[];
+	applyMaterials?: string[];
+	removedMaterials?: string[];
 	addedObjects: string[];
 	removedObjects: string[];
 	applyObjects: string[];
@@ -981,7 +985,7 @@ export interface BlenderSceneUnits {
 	/** Mass unit, e.g. "KILOGRAMS". Relevant only for physics-driven assets. */
 	massUnit: string;
 	/** Length in metres of one Blender unit, derived. The number to compare against. */
-	oneUnitInMeters: number;
+	oneUnitInMeters: number | null;
 }
 
 export interface SceneInfoSelection {
@@ -1405,6 +1409,7 @@ export interface CritiqueLogOptions {
 	 */
 	moduleName: string;
 	iteration?: number;
+	referenceId?: string;
 	accuracy: number;
 	geometry: number;
 	materials: number;

@@ -53,12 +53,12 @@ export interface CritiqueRankingResult {
 }
 
 const HEADER_MODULE = /^\[\S+\] iteration_(\d+) module=(\S+) budget (\d+)\/(\d+)$/;
-const SCORE_LINE = /^Score: (\d+)\/(\d+)$/;
-const AXIS_LINE = /^([A-Za-z][A-Za-z& ]*): (\d+)\/(\d+)$/;
+const SCORE_LINE = /^Score: (\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/;
+const AXIS_LINE = /^([A-Za-z][A-Za-z& ]*): (\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/;
 const ISSUES_HEADER = /^Issues:\s*$/;
 const ISSUE_LINE = /^\s*-\s+(.*)$/;
 const NEXT_ACTION = /^Next action:\s*(.*)$/;
-const VIEW_LINE = /^View adequacy: (\d+)\/(\d+)\b/;
+const VIEW_LINE = /^View adequacy: (\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)\b/;
 const DECISION_LINE = /^Decision: (present to user|continue iterating|REJECT)/;
 const REJECT_REASON = /^Decision: REJECT — (.*)$/;
 
@@ -102,7 +102,7 @@ export function parseCritiqueLog(text: string): CritiqueVerdictRecord[] {
 		inIssues = false;
 	};
 
-	for (const line of text.split("\n")) {
+	for (const line of text.split(/\r?\n/)) {
 		const header = HEADER_MODULE.exec(line);
 		if (header) {
 			flush();
@@ -189,7 +189,7 @@ export async function blenderRankAssets(options: {
 	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
 	const critiqueLogPath = join(manifest.workspacePath, "critique.log");
 	const topFraction = options.topFraction ?? 0.1;
-	if (topFraction <= 0 || topFraction > 1) {
+	if (!Number.isFinite(topFraction) || topFraction <= 0 || topFraction > 1) {
 		throw new Error(`topFraction must be in (0, 1]; got ${topFraction}. A ranking that keeps nothing, or everything, is not a ranking.`);
 	}
 	const minScore = options.minScore ?? 0;

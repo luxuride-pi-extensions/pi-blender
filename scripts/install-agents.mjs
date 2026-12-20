@@ -131,16 +131,15 @@ const notAgents = ["exchange.md"];
  * what the shared checks ask about when a template names a `blender_*` tool.
  */
 function extensionIsResolvable(extension) {
-	return existsSync(join(PI_AGENT_DIR, "extensions", extension));
+	const candidate = join(PI_AGENT_DIR, "extensions", extension);
+	if (extension === "pi-blender") {
+		return existsSync(join(candidate, "package.json")) || existsSync(join(REPO_ROOT, "package.json"));
+	}
+	return existsSync(candidate);
 }
 
 const options = parseArgs(process.argv.slice(2));
 const extensionDir = resolveExtensionDir(options);
-const todoEntry = resolveTodoEntry(options);
-const replacements = [
-	[EXTENSION_PLACEHOLDER, extensionDir],
-	[TODO_PLACEHOLDER, todoEntry],
-];
 
 const sources = readdirSync(SOURCE_DIR)
 	.filter((name) => name.endsWith(".md") && !retired.includes(name) && !notAgents.includes(name))
@@ -150,6 +149,11 @@ if (sources.length === 0) {
 	console.error(`No agent definitions found in ${SOURCE_DIR}`);
 	process.exit(1);
 }
+
+const needsTodo = sources.some((name) => readFileSync(join(SOURCE_DIR, name), "utf8").includes(TODO_PLACEHOLDER));
+const todoEntry = needsTodo ? resolveTodoEntry(options) : undefined;
+const replacements = [[EXTENSION_PLACEHOLDER, extensionDir]];
+if (todoEntry !== undefined) replacements.push([TODO_PLACEHOLDER, todoEntry]);
 
 let drifted = 0;
 let warned = 0;
@@ -213,5 +217,5 @@ if (options.check) {
 } else {
 	console.log(`\nInstalled ${sources.length} agent definition(s) into ${options.out}`);
 	console.log(`  extension: ${extensionDir}`);
-	console.log(`  todo:      ${todoEntry}`);
+	if (todoEntry !== undefined) console.log(`  todo:      ${todoEntry}`);
 }

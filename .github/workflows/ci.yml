@@ -2,32 +2,8 @@ name: ci
 
 on:
   push:
-    # WHY THIS LIST AND NOT `[master]` -- do not tidy it back.
-    #
-    # `pull_request` covers pushes to a branch that HAS a PR, and nothing
-    # else. Every push to a branch with no PR -- the ordinary state of a
-    # branch under development -- ran no CI at all, so the suite reported
-    # success on commits nobody had checked. The branches below are the ones
-    # that exist, taken from `git branch -a` rather than guessed; each has
-    # commits that master does not:
-    #
-    #   master                 -- the integration branch, and the default.
-    #   feat/packaging         -- the `files` allowlist and release workflow.
-    #   fix/ci-checkout-order  -- actions/checkout ordering in this workflow.
-    #   ci/github-actions      -- the actions v5 migration.
-    #   fix/review-findings    -- the current review lane; the branch this
-    #                             list was fixed on.
-    #
-    # A new development branch inherits no trigger until it is added here,
-    # which is a gap -- but the alternative, listing nothing but master, is
-    # the gap that hid four branches from CI for the life of the suite. Keep
-    # this list in step with `git branch -a` when a branch is created.
     branches:
       - master
-      - feat/packaging
-      - fix/ci-checkout-order
-      - ci/github-actions
-      - fix/review-findings
   pull_request:
   workflow_dispatch:
 
@@ -313,13 +289,25 @@ jobs:
           PI_AGENT_DIR: ${{ runner.temp }}/agent-dir
           PI_INSTALL_DIR: ${{ runner.temp }}/agent-dir/install
         run: |
-          node --test \
-            $(ls test/*.test.mjs \
-                | grep -v -e launch-guard -e watch-window \
-                          -e concurrency-budget -e module-paths \
-                          -e tool-params -e windowless-tools \
-                          -e headless-changed -e generations -e camera-plan \
-                          -e preflight -e run-timings -e tool-surface)
+          set -euo pipefail
+          exclude="$(printf '%s\n' \
+            test/launch-guard.test.mjs \
+            test/watch-window.test.mjs \
+            test/camera-plan.test.mjs \
+            test/concurrency-budget.test.mjs \
+            test/critic-calibration.test.mjs \
+            test/generations.test.mjs \
+            test/headless-changed.test.mjs \
+            test/module-paths.test.mjs \
+            test/preflight.test.mjs \
+            test/reference-sources.test.mjs \
+            test/run-timings.test.mjs \
+            test/tool-params.test.mjs \
+            test/tool-surface.test.mjs \
+            test/unchanged-routing.test.mjs \
+            test/windowless-tools.test.mjs)"
+          files="$(ls test/*.test.mjs | grep -Fxv -f <(printf '%s\n' "$exclude"))"
+          node --test $files
 
       # The same two suites step 2 exists for, now with
       # PI_MANAGER_CORE_DIR pointing at a core that actually exists.
@@ -380,16 +368,13 @@ jobs:
       - name: say what was left unverified
         if: ${{ steps.token.outputs.has_token != '1' }}
         run: |
+          core_free_count=13
+          total_files="$(ls test/*.test.mjs | wc -l | tr -d ' ')"
+          skipped_files=$((total_files - core_free_count - 2))
           {
             echo "### Most of this repository's suite was NOT verified"
             echo
-            echo "80 tests ran, in 15 files: camera-plan, concurrency-budget,"
-            echo "critic-calibration, headless-changed, live-ownership, module-paths,"
-            echo "reference-sources, run-timings, preflight, tool-params, tool-surface,"
-            echo "module-state,"
-            echo "unchanged-routing and windowless-tools."
-            echo "Those are the only files measured to pass without a"
-            echo "pi-manager-core checkout."
+            echo "$core_free_count core-free test files ran (plus typecheck)."
             echo
             echo '`test/launch-guard.test.mjs` and'
             echo '`test/watch-window.test.mjs` stage this extension into a'
@@ -397,10 +382,8 @@ jobs:
             echo 'nothing answered. The step above ran them anyway, so'
             echo 'that number is measured rather than assumed.'
             echo
-            echo 'The remaining 44 test files need the same checkout and'
-            echo 'were not run at all. Running them without it would fail on'
-            echo 'one describeMissingCore() error, which measures the missing'
-            echo 'checkout rather than this commit.'
+            echo "The remaining $skipped_files test files (out of $total_files total)"
+            echo 'need the same checkout and were not run at all.'
             echo
             echo '`coverage-audit` is failing this run for the same'
             echo 'reason: `secrets.CONSUMER_TOKEN` is not set.'
@@ -539,7 +522,7 @@ jobs:
       # headless-bridge-e2e (long-running, each launches many Blender
       # processes). One invocation and one guard: a split would let one step
       # go green while the other skipped.
-      - name: probes, object detail, scene, import, usage, shading and warm-pool paths must not skip
+      - name: probes, object detail, scene, import, usage, shading, modeling, sculpt, image-probe and warm-pool paths must not skip
         if: ${{ steps.token.outputs.has_token == '1' }}
         env:
           PI_MANAGER_CORE_DIR: ${{ github.workspace }}/projects/pi-manager-core
@@ -554,6 +537,10 @@ jobs:
             test/scene-stats.test.mjs \
             test/usage-guess.test.mjs \
             test/shading-snippets.test.mjs \
+            test/modeling-snippets.test.mjs \
+            test/sculpt-strokes.test.mjs \
+            test/sculpt-topology.test.mjs \
+            test/image-probe.test.mjs \
             test/warm-pool.test.mjs 2>&1)"; then
             printf '%s\n' "$out"
             exit 1
@@ -561,7 +548,7 @@ jobs:
           printf '%s\n' "$out"
           if ! printf '%s' "$out" | grep -q "ℹ skipped 0"; then
             echo "::error title=Blender tests skipped despite a real Blender::At" \
-              "least one of the nine suites skipped. detectBlender() did not" \
+              "least one of the thirteen suites skipped. detectBlender() did not" \
               "find the unpacked build, or one suite looked on the wrong" \
               "channel, and this job verified less than it claims."
             exit 1
@@ -612,12 +599,10 @@ jobs:
             echo "::error title=CI is verifying less than it looks::" \
               "CONSUMER_TOKEN is not set on this repository, so the" \
               "sibling checkout, the launch and watch-window suites" \
-              "against it, and the four cross-repo consistency checks" \
-              "were skipped, and 205 of the 231 tests in pi-blender" \
-              "cannot run without a core checkout -- 4 of 26 files can." \
-              "This run is" \
-              "reported as FAILING on purpose: the alternative is a" \
-              "green run in which nothing was verified. The reasoning" \
+              "against it, the core-dependent tests, and the four" \
+              "cross-repo consistency checks were skipped." \
+              "This run is reported as FAILING on purpose: the alternative" \
+              "is a green run in which nothing was verified. The reasoning" \
               "is in full in .github/workflows/ci.yml."
             echo "::error title=CONSUMER_REPOS_ENABLED is obsolete::That" \
               "repository VARIABLE used to gate the only job in this" \

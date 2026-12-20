@@ -6,6 +6,7 @@
  * Works headlessly or into an active live session through live-bridge.
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, realpathSync } from "node:fs";
 import { copyFile, mkdir } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
@@ -86,7 +87,7 @@ export async function blenderImportAsset(options: ImportAssetOptions): Promise<I
 	const checkpointsDir = join(manifest.workspacePath, "checkpoints");
 	await mkdir(checkpointsDir, { recursive: true });
 	const timestamp = Date.now();
-	const checkpointPath = join(checkpointsDir, `pre-import-${timestamp}.blend`);
+	const checkpointPath = join(checkpointsDir, `pre-import-${timestamp}-${process.pid}-${randomUUID().slice(0, 8)}.blend`);
 	await copyFile(manifest.blendPath, checkpointPath);
 
 	let bridgeResult: BridgeImportResponse;

@@ -1,7 +1,7 @@
 ---
 name: blender-camera-aligner
 description: Blender camera aligner — places and iterates a camera until its render matches a reference image, using numeric bounds and critic verdicts. Use when the framing is wrong or a reference comparison needs the right viewpoint. Never sees an image itself.
-tools: subagent, read, blender_scene_info, blender_geometry_probe, blender_save_view, blender_render, blender_execute_python, blender_bridge_status, contact_supervisor
+tools: subagent, read, write, edit, blender_scene_info, blender_geometry_probe, blender_save_view, blender_render, blender_execute_python, blender_bridge_status, contact_supervisor
 # Point this at the installed extension directory for YOUR machine. There is no
 # `~` or env-var expansion for this field (pi-subagents only resolves `.`/`..`
 # style relative paths), so an absolute path is required. The copy of this file

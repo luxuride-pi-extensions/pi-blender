@@ -6,11 +6,16 @@
  */
 
 import { spawn } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
+
+const MAX_TIMER_MS = 2_147_483_647;
+const DEFAULT_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 
 export interface ExecOptions {
 	signal?: AbortSignal;
 	timeout?: number;
 	cwd?: string;
+	maxBuffer?: number;
 	/**
 	 * Called with the child's pid as soon as it exists, before any output.
 	 *
@@ -40,17 +45,28 @@ export async function execCommand(
 	}
 	return await new Promise((resolvePromise) => {
 		const proc = spawn(command, args, {
-			cwd,
+			cwd: options?.cwd ?? cwd,
 			shell: false,
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 
+		const stdoutDecoder = new StringDecoder("utf8");
+		const stderrDecoder = new StringDecoder("utf8");
+		const maxBuffer =
+			typeof options?.maxBuffer === "number" && Number.isFinite(options.maxBuffer) && options.maxBuffer > 0
+				? options.maxBuffer
+				: DEFAULT_MAX_BUFFER_BYTES;
 		let stdout = "";
 		let stderr = "";
+		let stdoutBytes = 0;
+		let stderrBytes = 0;
+		let stdoutTruncated = false;
+		let stderrTruncated = false;
 		let killed = false;
 		let spawnError: Error | undefined;
 		let settled = false;
 		let timeoutId: NodeJS.Timeout | undefined;
+		let killTimer: NodeJS.Timeout | undefined;
 		let abortListener: (() => void) | undefined;
 
 		// Before any stream handling: a listener that registers the child can
@@ -65,9 +81,14 @@ export async function execCommand(
 			if (settled) return;
 			settled = true;
 			if (timeoutId) clearTimeout(timeoutId);
+			if (killTimer) clearTimeout(killTimer);
 			if (abortListener && options?.signal) {
 				options.signal.removeEventListener("abort", abortListener);
 			}
+			const stdoutTail = stdoutDecoder.end();
+			if (stdoutTail && !stdoutTruncated) stdout += stdoutTail;
+			const stderrTail = stderrDecoder.end();
+			if (stderrTail && !stderrTruncated) stderr += stderrTail;
 			// A process that never started has no exit code and was not killed, so
 			// the old `?? (killed ? 1 : 0)` reported success for a spawn failure
 			// (e.g. a bad BLENDER_PATH producing ENOENT) and callers checking
@@ -87,14 +108,25 @@ export async function execCommand(
 		const killProcess = () => {
 			if (killed) return;
 			killed = true;
-			proc.kill("SIGTERM");
-			setTimeout(() => {
-				if (!proc.killed) proc.kill("SIGKILL");
-			}, 5_000).unref();
+			try {
+				proc.kill("SIGTERM");
+			} catch {
+				// Process may have already exited.
+			}
+			killTimer = setTimeout(() => {
+				if (!settled && proc.exitCode === null && proc.signalCode === null) {
+					try {
+						proc.kill("SIGKILL");
+					} catch {
+						// Process already exited.
+					}
+				}
+			}, 5_000);
+			killTimer.unref();
 		};
 
-		if (options?.timeout) {
-			timeoutId = setTimeout(killProcess, options.timeout);
+		if (typeof options?.timeout === "number" && Number.isFinite(options.timeout) && options.timeout > 0) {
+			timeoutId = setTimeout(killProcess, Math.min(options.timeout, MAX_TIMER_MS));
 		}
 
 		if (options?.signal) {
@@ -103,14 +135,34 @@ export async function execCommand(
 		}
 
 		proc.stdout.on("data", (chunk: Buffer) => {
-			stdout += chunk.toString();
+			if (stdoutTruncated) return;
+			if (stdoutBytes + chunk.length > maxBuffer) {
+				const remaining = Math.max(0, maxBuffer - stdoutBytes);
+				if (remaining > 0) stdout += stdoutDecoder.write(chunk.subarray(0, remaining));
+				stdout += "\n...[stdout truncated]";
+				stdoutBytes = maxBuffer;
+				stdoutTruncated = true;
+				return;
+			}
+			stdoutBytes += chunk.length;
+			stdout += stdoutDecoder.write(chunk);
 		});
 		proc.stderr.on("data", (chunk: Buffer) => {
-			stderr += chunk.toString();
+			if (stderrTruncated) return;
+			if (stderrBytes + chunk.length > maxBuffer) {
+				const remaining = Math.max(0, maxBuffer - stderrBytes);
+				if (remaining > 0) stderr += stderrDecoder.write(chunk.subarray(0, remaining));
+				stderr += "\n...[stderr truncated]";
+				stderrBytes = maxBuffer;
+				stderrTruncated = true;
+				return;
+			}
+			stderrBytes += chunk.length;
+			stderr += stderrDecoder.write(chunk);
 		});
 		proc.on("error", (error) => {
 			spawnError = error;
-			stderr += `\n${error.message}`;
+			if (!stderrTruncated) stderr += `\n${error.message}`;
 			finish();
 		});
 		proc.on("close", (code) => {

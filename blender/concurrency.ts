@@ -16,6 +16,7 @@
  * not run faster for wanting them.
  */
 
+import { readFileSync } from "node:fs";
 import { freemem, cpus } from "node:os";
 
 /** Env var naming the ceiling a caller wants. Unset means DEFAULT_MAX_PARALLEL_RUNS. */
@@ -97,6 +98,24 @@ export interface RunBudget {
 	warning: string | undefined;
 }
 
+function availableMemoryBytes(): number {
+	// On Linux, os.freemem() reports MemFree and ignores reclaimable page cache;
+	// MemAvailable reflects memory actually available without swapping.
+	if (process.platform === "linux") {
+		try {
+			const meminfo = readFileSync("/proc/meminfo", "utf8");
+			const match = /^MemAvailable:\s+(\d+)\s+kB$/m.exec(meminfo);
+			if (match) {
+				const kb = Number(match[1]);
+				if (Number.isFinite(kb) && kb > 0) return kb * 1024;
+			}
+		} catch {
+			// Fall back to os.freemem().
+		}
+	}
+	return freemem();
+}
+
 export function describeMachineLimits(): { memory: number; cores: number; coreRuns: number; rssBytes: number; coresPerRun: number } {
 	// cpus() and not availableParallelism(): both are cgroup-aware, and the
 	// affinity mask is the older of the two, so it cannot be newer than the
@@ -107,7 +126,7 @@ export function describeMachineLimits(): { memory: number; cores: number; coreRu
 		coreRuns: Math.max(1, Math.floor(cores / CORES_PER_RUN)),
 		// A floor of one run's worth, so a nearly-full machine still permits a run
 		// instead of refusing all of them and reporting an impossible count.
-		memory: Math.max(1, Math.floor((freemem() * 0.5) / RSS_PER_RUN_BYTES)),
+		memory: Math.max(1, Math.floor((availableMemoryBytes() * 0.5) / RSS_PER_RUN_BYTES)),
 		rssBytes: RSS_PER_RUN_BYTES,
 		coresPerRun: CORES_PER_RUN,
 	};
@@ -152,6 +171,10 @@ export function resolveMaxParallelRuns(): number {
  * asking for fewer runs than the box can hold is not a request to overcommit.
  */
 export function resolveRunBudget(requested: number = resolveMaxParallelRuns()): RunBudget {
+	const safeRequested =
+		typeof requested === "number" && Number.isFinite(requested) && requested >= 1
+			? Math.floor(requested)
+			: resolveMaxParallelRuns();
 	const { memory, cores, coreRuns } = machineLimits();
 	const rssMb = Math.round(RSS_PER_RUN_BYTES / (1024 * 1024));
 	const terms: Array<{ name: string; limit: number }> = [
@@ -160,24 +183,24 @@ export function resolveRunBudget(requested: number = resolveMaxParallelRuns()): 
 		{ name: `free memory at ${rssMb} MB per run`, limit: memory },
 	];
 
-	const binding = terms.filter((term) => term.limit < requested);
-	const effective = Math.max(1, Math.min(requested, ...terms.map((term) => term.limit)));
+	const binding = terms.filter((term) => term.limit < safeRequested);
+	const effective = Math.max(1, Math.min(safeRequested, ...terms.map((term) => term.limit)));
 	const reasons = binding.map((term) => `${term.name} allows ${term.limit}`);
 
-	if (effective >= requested) {
-		return { requested, effective, clamped: false, reasons: [], warning: undefined };
+	if (effective >= safeRequested) {
+		return { requested: safeRequested, effective, clamped: false, reasons: [], warning: undefined };
 	}
 
-	const gb = Math.round(((requested * RSS_PER_RUN_BYTES) / (1024 * 1024 * 1024)) * 10) / 10;
+	const gb = Math.round(((safeRequested * RSS_PER_RUN_BYTES) / (1024 * 1024 * 1024)) * 10) / 10;
 	const warning =
-		`${ENV_MAX_PARALLEL_RUNS}=${requested} requested; clamping to ${effective} (${reasons.join("; ")}). ` +
+		`${ENV_MAX_PARALLEL_RUNS}=${safeRequested} requested; clamping to ${effective} (${reasons.join("; ")}). ` +
 		`Only ${MAX_MEASURED_PARALLEL_RUNS} concurrent headless Blenders have been measured on this project, so anything above that is a projection. ` +
-		`${requested} runs need about ${gb} GB of memory, which memory is rarely the term that binds -- ` +
+		`${safeRequested} runs need about ${gb} GB of memory, which memory is rarely the term that binds -- ` +
 		`cores are, because N Blenders each render-thread-pooling into the same ${cores} of them do not scale past the pool. ` +
 		`Set ${ENV_MAX_PARALLEL_RUNS} to the count you actually intend to run concurrently and this stops clamping; ` +
 		`or leave it unset and the default ${DEFAULT_MAX_PARALLEL_RUNS} applies, clamped the same way.`;
 
-	return { requested, effective, clamped: true, reasons, warning };
+	return { requested: safeRequested, effective, clamped: true, reasons, warning };
 }
 
 /**
@@ -192,7 +215,11 @@ export class ParallelRunGate {
 	private active = 0;
 	private readonly waiters: Array<() => void> = [];
 
-	constructor(readonly limit: number) {}
+	constructor(readonly limit: number) {
+		if (!Number.isInteger(limit) || limit < 1) {
+			throw new RangeError(`ParallelRunGate limit must be an integer >= 1 (got ${limit}).`);
+		}
+	}
 
 	/** Slots held by admitted runs plus slots already promised to a woken waiter. */
 	get inFlight(): number {
@@ -213,12 +240,32 @@ export class ParallelRunGate {
 	 * arriving in that window would be admitted on the free slot, and the woken
 	 * waiter would then take its own — running limit + 1.
 	 */
-	async acquire(): Promise<() => void> {
+	async acquire(signal?: AbortSignal): Promise<() => void> {
+		if (signal?.aborted) {
+			throw signal.reason instanceof Error ? signal.reason : new Error("Operation aborted.");
+		}
 		if (this.active < this.limit) {
 			this.active += 1;
 			return this.#release();
 		}
-		await new Promise<void>((resolve) => this.waiters.push(resolve));
+		await new Promise<void>((resolve, reject) => {
+			let settled = false;
+			const waiter = () => {
+				if (settled) return;
+				settled = true;
+				signal?.removeEventListener("abort", onAbort);
+				resolve();
+			};
+			const onAbort = () => {
+				if (settled) return;
+				settled = true;
+				const idx = this.waiters.indexOf(waiter);
+				if (idx !== -1) this.waiters.splice(idx, 1);
+				reject(signal?.reason instanceof Error ? signal.reason : new Error("Operation aborted."));
+			};
+			this.waiters.push(waiter);
+			signal?.addEventListener("abort", onAbort, { once: true });
+		});
 		return this.#release();
 	}
 

@@ -129,7 +129,7 @@ All twelve of these are yours to spawn, and no others.
   model, after that model's parts all exist.** This is not conditional: four
   parts landing in `model.blend` looks finished and is not.
 
-There are **three more**, for scenes rather than models. You spawn these INSTEAD
+There are **four more**, for scenes rather than models. You spawn these INSTEAD
 of the three above when the brief is a space; see "Two pipelines" below.
 
 - `blender-composition-worker` (writer): builds ONE CONCERN of a room — shell,
@@ -478,7 +478,8 @@ you can ship.
 **When it is not.** Anything with hard-surface edges that must hold a chamfer, a
 character that must deform, a part that must be dimensionally exact, or a
 modular set that must line up. There, a blockout costs you a rebuild you would
-otherwise not have needed, and `blender_import_asset` of a real asset is better.
+otherwise not have needed, and importing a real asset directly (via the user
+or an interactive session with `blender_import_asset`) is better.
 
 **It is a starting point, and never a module output.** The import lands in its
 own `Blockout` collection and every object is tagged `pi_blender_blockout`.
@@ -574,17 +575,21 @@ convention is missing from this list it does not exist.
   `diffuse_color` to match so the viewport and the render agree. Say this in the
   brief whenever a brief names a colour, because a worker left to guess picks
   `diffuse_color`.
-- **Rendering**: you do not hold `blender_render`; the worker renders and the
-  critic judges, and you brief them. `blender_render` defaults to
-  `renderMethod="live"`, camera-based — have workers use that. `background`
+- **Rendering**: you do not hold `blender_render`; workers capture renders
+  through `blender_module_run` / `blender_branch_run`, and the critic holds
+  `blender_render` and judges the result. `blender_render` defaults to
+  `renderMethod="live"`, camera-based — have critics use that. `background`
   is for final, refined, higher-quality output only; it is slower and better
   suited to delivery than to iteration. `viewSource="current-view"` is for when
   the user explicitly asked for the raw viewport, and nothing else.
 - **Modes**: `blender_set_mode` takes OBJECT, POSE, EDIT_MESH, EDIT_ARMATURE,
   SCULPT, TEXTURE_PAINT, VERTEX_PAINT, WEIGHT_PAINT, FACE_PAINT and `UV` (the
-  last enters edit mode and turns on the viewport UV editor). You do not hold
-  it either: brief the worker to switch, and name `objectName` when you mean a
-  specific object. Paint modes require a MESH; POSE and EDIT_ARMATURE require
+  last enters edit mode and turns on the viewport UV editor). Neither you nor
+  the bundled subagents hold `blender_set_mode` in their default allowlists;
+  it is available only in interactive/direct sessions (or when explicitly
+  enabled), so brief workers to author paint/rig changes as bpy data and note
+  that switching the viewport mode happens via the user or an interactive call.
+  Paint modes require a MESH; POSE and EDIT_ARMATURE require
   an ARMATURE. A paint mode is how the USER sees the work, so switch and render
   to verify rather than trusting the script. With no watch window open the call
   returns `switched: false` and a reason — a normal outcome, not a reason to

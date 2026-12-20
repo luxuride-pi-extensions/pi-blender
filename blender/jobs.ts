@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getBlenderBridgeDir } from "../config.js";
 
@@ -27,6 +27,28 @@ export function getJobsDir(): string {
 	return join(getBlenderBridgeDir(), "jobs");
 }
 
+const jobUpdateLocks = new Map<string, Promise<unknown>>();
+
+function withJobLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
+	const previous = jobUpdateLocks.get(id) ?? Promise.resolve();
+	const next = previous.catch(() => undefined).then(fn);
+	jobUpdateLocks.set(id, next);
+	return next.finally(() => {
+		if (jobUpdateLocks.get(id) === next) jobUpdateLocks.delete(id);
+	});
+}
+
+async function writeJsonAtomic(filePath: string, value: unknown): Promise<void> {
+	const tmp = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
+	await writeFile(tmp, JSON.stringify(value, null, 2), "utf-8");
+	try {
+		await rename(tmp, filePath);
+	} catch (error) {
+		await rm(tmp, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
+
 export async function createJob(
 	type: string,
 	metadata?: Record<string, unknown>,
@@ -44,7 +66,7 @@ export async function createJob(
 		metadata,
 	};
 	const filePath = join(jobsDir, `${id}.json`);
-	await writeFile(filePath, JSON.stringify(record, null, 2), "utf-8");
+	await writeJsonAtomic(filePath, record);
 	return record;
 }
 
@@ -55,28 +77,19 @@ export async function updateJob(
 	if (!isJobId(id)) {
 		throw new Error(`Refusing to update job "${id}": not a job id.`);
 	}
-	const jobsDir = getJobsDir();
-	const filePath = join(jobsDir, `${id}.json`);
-	let current: DeferredJobRecord;
-	try {
+	return withJobLock(id, async () => {
+		const jobsDir = getJobsDir();
+		const filePath = join(jobsDir, `${id}.json`);
 		const raw = await readFile(filePath, "utf-8");
-		current = JSON.parse(raw);
-	} catch {
-		current = {
-			id,
-			type: updates.type ?? "unknown",
-			state: "running",
-			createdAt: new Date().toISOString(),
+		const current = JSON.parse(raw) as DeferredJobRecord;
+		const updated: DeferredJobRecord = {
+			...current,
+			...updates,
 			updatedAt: new Date().toISOString(),
 		};
-	}
-	const updated: DeferredJobRecord = {
-		...current,
-		...updates,
-		updatedAt: new Date().toISOString(),
-	};
-	await writeFile(filePath, JSON.stringify(updated, null, 2), "utf-8");
-	return updated;
+		await writeJsonAtomic(filePath, updated);
+		return updated;
+	});
 }
 
 /**
@@ -113,7 +126,14 @@ export async function listJobs(): Promise<DeferredJobRecord[]> {
 			if (!file.endsWith(".json")) continue;
 			try {
 				const raw = await readFile(join(jobsDir, file), "utf-8");
-				records.push(JSON.parse(raw));
+				const parsed = JSON.parse(raw) as Partial<DeferredJobRecord>;
+				if (
+					typeof parsed?.id === "string" &&
+					typeof parsed.state === "string" &&
+					typeof parsed.createdAt === "string"
+				) {
+					records.push(parsed as DeferredJobRecord);
+				}
 			} catch {
 				// Ignore corrupt or concurrent writes
 			}
@@ -139,32 +159,55 @@ export async function cancelJob(
 	id: string,
 	reason = "cancelled by request",
 ): Promise<DeferredJobRecord> {
-	const job = await getJob(id);
-	if (!job) {
+	if (!isJobId(id)) {
 		throw new Error(`Job "${id}" not found in job registry.`);
 	}
-	if (job.state === "cancelled") return job;
-	if (job.state !== "running") {
-		throw new Error(`Job "${id}" is already ${job.state}.`);
-	}
-	// Write the decision BEFORE aborting: the abort rejects the worker
-	// synchronously, and its catch would otherwise race this write and land as
-	// "failed" on a job the user just cancelled.
-	await updateJob(id, { state: "cancelled", cancelReason: reason });
+	const result = await withJobLock(id, async () => {
+		const filePath = join(getJobsDir(), `${id}.json`);
+		let job: DeferredJobRecord;
+		try {
+			job = JSON.parse(await readFile(filePath, "utf-8")) as DeferredJobRecord;
+		} catch {
+			throw new Error(`Job "${id}" not found in job registry.`);
+		}
+		if (job.state === "cancelled") return job;
+		if (job.state !== "running") {
+			throw new Error(`Job "${id}" is already ${job.state}.`);
+		}
+		const updated: DeferredJobRecord = {
+			...job,
+			state: "cancelled",
+			cancelReason: reason,
+			updatedAt: new Date().toISOString(),
+		};
+		await writeJsonAtomic(filePath, updated);
+		return updated;
+	});
 	inFlight.get(id)?.abort(new Error(reason));
 	inFlight.delete(id);
-	const settled = (await getJob(id)) as DeferredJobRecord;
-	if (settled.state === "cancelled") return settled;
-	// A worker outcome read before this write can land after it; the decision wins.
-	return (await updateJob(id, { state: "cancelled", cancelReason: reason })) as DeferredJobRecord;
+	return result;
 }
 
 async function finishJob(id: string, updates: Partial<DeferredJobRecord>): Promise<void> {
-	const current = await getJob(id);
-	// A cancelled job is a decision, not a missing update: its worker may
-	// finish a fraction of a second later while the process is dying.
-	if (current?.state === "cancelled") return;
-	await updateJob(id, updates);
+	if (!isJobId(id)) return;
+	await withJobLock(id, async () => {
+		const filePath = join(getJobsDir(), `${id}.json`);
+		let current: DeferredJobRecord;
+		try {
+			current = JSON.parse(await readFile(filePath, "utf-8")) as DeferredJobRecord;
+		} catch {
+			return;
+		}
+		// A cancelled job is a decision, not a missing update: its worker may
+		// finish a fraction of a second later while the process is dying.
+		if (current.state === "cancelled") return;
+		const updated: DeferredJobRecord = {
+			...current,
+			...updates,
+			updatedAt: new Date().toISOString(),
+		};
+		await writeJsonAtomic(filePath, updated);
+	});
 }
 
 export async function listInFlightJobs(): Promise<DeferredJobRecord[]> {
@@ -183,13 +226,21 @@ export function dispatchDeferredJob<T>(
 		Promise.resolve()
 			.then(() => worker(controller.signal))
 			.then(async (result) => {
-				await finishJob(job.id, { state: "completed", result });
+				try {
+					await finishJob(job.id, { state: "completed", result });
+				} catch {
+					// Never crash the host on late job-record persistence errors.
+				}
 			})
 			.catch(async (error) => {
-				await finishJob(job.id, {
-					state: "failed",
-					error: error instanceof Error ? error.message : String(error),
-				});
+				try {
+					await finishJob(job.id, {
+						state: "failed",
+						error: error instanceof Error ? error.message : String(error),
+					});
+				} catch {
+					// Never crash the host on late job-record persistence errors.
+				}
 			})
 			.finally(() => {
 				inFlight.delete(job.id);

@@ -1185,16 +1185,26 @@ export function checkReferenceDocs() {
 	console.log(`[update-reference-docs] All reference documents validated successfully.`);
 }
 
-const args = process.argv.slice(2);
-if (args.includes("--check")) {
+function isMain() {
 	try {
-		checkReferenceDocs();
-		process.exit(0);
-	} catch (err) {
-		console.error(`[update-reference-docs] Validation failed:`, err);
-		process.exit(1);
+		return Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+	} catch {
+		return false;
 	}
-} else {
-	writeReferenceDocs();
-	checkReferenceDocs();
+}
+
+if (isMain()) {
+	const args = process.argv.slice(2);
+	if (args.includes("--check")) {
+		try {
+			checkReferenceDocs();
+			process.exit(0);
+		} catch (err) {
+			console.error(`[update-reference-docs] Validation failed:`, err);
+			process.exit(1);
+		}
+	} else {
+		writeReferenceDocs();
+		checkReferenceDocs();
+	}
 }

@@ -9,7 +9,7 @@
  *   4. "blender" on PATH
  */
 
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -21,7 +21,7 @@ import { getBlankBlendPath, getBlenderBridgeDir, getBlenderInstanceId, getBundle
 import { formatBlankReapResult, formatReapResult, reapOrphanedBridgeDirs, reapStaleBlankBlends } from "./blender/reap.js";
 // isHeartbeatFresh is aliased on import because launch.ts has a local
 // no-argument wrapper of the same name below; the module version takes a dir.
-import { isBridgeAlive, isHeartbeatFresh as isHeartbeatFreshIn, LIVE_BRIDGE_LAUNCH_WATCHDOG_MS } from "./blender/liveness.js";
+import { isBridgeAlive, isHeartbeatFresh as isHeartbeatFreshIn, LIVE_BRIDGE_LAUNCH_WATCHDOG_MS, pidIsRunning, readLockHolderPid } from "./blender/liveness.js";
 
 const DEFAULT_BLENDER_PATH = "/Applications/Blender.app/Contents/MacOS/Blender";
 const FLATPAK_BLENDER_REF = "org.blender.Blender";
@@ -97,45 +97,48 @@ const LAUNCH_CLAIM_STALE_MS = LIVE_BRIDGE_LAUNCH_WATCHDOG_MS;
  */
 function tryClaimLaunch(): boolean {
 	const path = join(getBlenderBridgeDir(), "launch.claim");
-	try {
-		mkdirSync(getBlenderBridgeDir(), { recursive: true });
-		const handle = openSync(path, "wx");
+	let attempts = 0;
+	while (attempts < 3) {
+		attempts += 1;
 		try {
-			// writeFileSync accepts the raw fd; only the exclusive CREATE is
-			// load-bearing here, so the content does not need its own atomic
-			// publish (a peer reading it mid-write sees unreadable, which
-			// releaseLaunchClaim treats as "not provably someone else's").
-			writeFileSync(
-				handle,
-				JSON.stringify({ pid: process.pid, instanceId: getBlenderInstanceId(), at: Date.now() }),
-			);
-		} finally {
-			closeSync(handle);
-		}
-		return true;
-	} catch (error) {
-		const code = (error as NodeJS.ErrnoException).code;
-		if (code !== "EEXIST") {
-			// A dir we cannot write to is a real problem, but failing the launch
-			// over it would leave the user with no Blender and no explanation.
-			// Fall through to launching on the in-process flag alone.
-			return true;
-		}
-		// A claim older than the cold-start budget belongs to a process that
-		// died between claiming and spawning. Reclaim it rather than blocking
-		// every process in the session out of Blender indefinitely.
-		try {
-			if (Date.now() - statSync(path).mtimeMs > LAUNCH_CLAIM_STALE_MS) {
-				rmSync(path, { force: true });
-				return tryClaimLaunch();
+			mkdirSync(getBlenderBridgeDir(), { recursive: true });
+			const handle = openSync(path, "wx");
+			try {
+				writeFileSync(
+					handle,
+					JSON.stringify({ pid: process.pid, instanceId: getBlenderInstanceId(), at: Date.now() }),
+				);
+			} finally {
+				closeSync(handle);
 			}
-		} catch {
-			// The holder released it between our EEXIST and this stat. Retrying
-			// the create is the correct response to a vanished claim.
-			return tryClaimLaunch();
+			return true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "EEXIST") {
+				// A dir we cannot write to is a real problem, but failing the launch
+				// over it would leave the user with no Blender and no explanation.
+				// Fall through to launching on the in-process flag alone.
+				return true;
+			}
+			// A claim older than the cold-start budget belongs to a process that
+			// died between claiming and spawning. Reclaim it rather than blocking
+			// every process in the session out of Blender indefinitely.
+			try {
+				const stats = statSync(path);
+				if (Date.now() - stats.mtimeMs > LAUNCH_CLAIM_STALE_MS) {
+					rmSync(path, { force: true });
+					continue;
+				}
+			} catch (statError) {
+				if ((statError as NodeJS.ErrnoException).code === "ENOENT") {
+					continue;
+				}
+				return false;
+			}
+			return false;
 		}
-		return false;
 	}
+	return false;
 }
 
 /**
@@ -245,6 +248,9 @@ export function resolveBlenderArgv(): Promise<BlenderArgv> {
 	cachedArgv ??= (async () => {
 		const configured = process.env.BLENDER_PATH?.trim();
 		if (configured) {
+			if (existsSync(configured)) {
+				return { command: configured, args: [] };
+			}
 			const [command, ...args] = configured.split(/\s+/).filter(Boolean);
 			if (command) {
 				return { command, args };
@@ -301,6 +307,17 @@ async function ensureInstanceClaimed(): Promise<void> {
 	if (instanceClaimed) return;
 	instanceClaimed = true;
 	try {
+		// Before the bridge sweep, because a bootstrap blend is judged abandoned
+		// by the liveness of the bridge dir its instance id names.
+		const blanks = await reapStaleBlankBlends();
+		const blankSummary = formatBlankReapResult(blanks);
+		if (blankSummary) console.error(blankSummary);
+	} catch (error) {
+		console.error(
+			`[pi-blender] could not sweep stale bootstrap blends: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	try {
 		const result = await reapOrphanedBridgeDirs();
 		const summary = formatReapResult(result);
 		if (summary) console.error(summary);
@@ -310,17 +327,6 @@ async function ensureInstanceClaimed(): Promise<void> {
 		// stop this process from launching its own UI.
 		console.error(
 			`[pi-blender] could not sweep stale Blender instance dirs: ${error instanceof Error ? error.message : String(error)}`,
-		);
-	}
-	try {
-		// After the bridge sweep, because a bootstrap blend is judged abandoned
-		// by the liveness of the bridge dir its instance id names.
-		const blanks = await reapStaleBlankBlends();
-		const blankSummary = formatBlankReapResult(blanks);
-		if (blankSummary) console.error(blankSummary);
-	} catch (error) {
-		console.error(
-			`[pi-blender] could not sweep stale bootstrap blends: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
 	try {
@@ -742,11 +748,12 @@ const SUPERVISOR_OWNER_FILE = "supervisor.owner";
 
 function writeSupervisorOwner(token: string): void {
 	try {
-		mkdirSync(getBlenderBridgeDir(), { recursive: true });
-		writeFileSync(
-			join(getBlenderBridgeDir(), SUPERVISOR_OWNER_FILE),
-			JSON.stringify({ pid: process.pid, token, at: Date.now() }),
-		);
+		const dir = getBlenderBridgeDir();
+		mkdirSync(dir, { recursive: true });
+		const target = join(dir, SUPERVISOR_OWNER_FILE);
+		const tmp = join(dir, `.${SUPERVISOR_OWNER_FILE}.${process.pid}.${randomUUID()}.tmp`);
+		writeFileSync(tmp, JSON.stringify({ pid: process.pid, token, at: Date.now() }));
+		renameSync(tmp, target);
 	} catch (error) {
 		// Not fatal, and the consequence is stated rather than swallowed: this
 		// instance keeps supervising, and any instance leaked by a later reload
@@ -959,9 +966,25 @@ function isSubagentChildProcess(): boolean {
  * long as a crashed pi process left the file behind.
  */
 function isBridgeLocked(): boolean {
+	const lockPath = join(getBlenderBridgeDir(), "bridge.lock");
 	try {
-		const mtimeMs = statSync(join(getBlenderBridgeDir(), "bridge.lock")).mtimeMs;
-		return Date.now() - mtimeMs < LIVE_BRIDGE_LOCK_STALE_MS;
+		const stats = statSync(lockPath);
+		const holderPid = readLockHolderPid(lockPath);
+		if (holderPid !== null) return pidIsRunning(holderPid);
+		return Date.now() - stats.mtimeMs < LIVE_BRIDGE_LOCK_STALE_MS;
+	} catch {
+		return false;
+	}
+}
+
+export function isBridgeLaunchInFlight(): boolean {
+	if (bridgeSpawnInFlight || bridgeWatchdog !== undefined) return true;
+	const claimPath = join(getBlenderBridgeDir(), "launch.claim");
+	try {
+		const stats = statSync(claimPath);
+		if (Date.now() - stats.mtimeMs > LAUNCH_CLAIM_STALE_MS) return false;
+		const holderPid = readLockHolderPid(claimPath);
+		return holderPid === null || pidIsRunning(holderPid);
 	} catch {
 		return false;
 	}
@@ -1020,17 +1043,10 @@ export function ensureLiveBridgeLaunchedForce(): void {
  * satisfied.
  */
 export async function requestWatchWindowLaunch(): Promise<void> {
-	// Idempotent on the authorization, not merely on liveness. The second
-	// /blender-watch of a session arrives in the window between the spawn and
-	// the first heartbeat, where isLiveBridgeAlive() is still false — so a
-	// liveness check alone would reset the launch flags below and start a SECOND
-	// window over the one already coming up. "At most one window" has to be
-	// enforced by the record of having asked, which is what the marker is.
-	//
-	// This is also why the window's own death needs no path here: the marker is
-	// removed when the window is closed deliberately, and a marker left behind
-	// by a crash is what the supervisor's relaunch exists for.
-	if (isWatchWindowAuthorized()) {
+	// Idempotent while a watch window is alive or actively launching. If the
+	// marker survived from a window that has since exited/crashed, allow
+	// re-running /blender-watch to reopen it instead of becoming a permanent no-op.
+	if (isWatchWindowAuthorized() && (isLiveBridgeAlive() || isBridgeLaunchInFlight())) {
 		await whenLaunchSettled();
 		return;
 	}
@@ -1040,6 +1056,11 @@ export async function requestWatchWindowLaunch(): Promise<void> {
 	resetBridgeLaunch();
 	ensureLiveBridgeLaunchedForce();
 	await whenLaunchSettled();
+	if (!isLiveBridgeAlive() && !isBridgeLaunchInFlight()) {
+		unauthorizeWatchWindow();
+		return;
+	}
+	startBridgeSupervisor();
 }
 
 function launchBridge(): void {
@@ -1107,24 +1128,27 @@ function launchBridge(): void {
 				clearBridgeWatchdog();
 				releaseLaunchClaim();
 				bridgeLaunchStarted = false;
+				consecutiveFailedLaunches += 1;
+				try {
+					rmSync(join(bridgeDir, SUPERVISION_WANTED_FILE), { force: true });
+				} catch {
+					// Ignore cleanup errors.
+				}
 				console.error(
 					`[pi-blender] warning: failed to start Blender (${command} ${args.join(" ")}): ${error.message}. Fix BLENDER_PATH or install Blender; the next blender_* call will retry.`,
 				);
 			});
+			child.once("spawn", () => {
+				markSupervisionWanted();
+			});
 			child.unref();
-			// A Blender process now exists, so this session wants one kept
-			// alive: record it durably, which is what a later session_start
-			// (including a /reload's fresh module instance) reads to decide
-			// whether supervision belongs here. Written here and not at the top
-			// of launchBridge so a suppressed or failed launch does not arm a
-			// supervisor for a UI that is not coming. See isSupervisionWanted.
-			markSupervisionWanted();
-			// The spawn succeeded, which is not proof of a UI: it may die before
-			// its first poll. Watch for the first heartbeat.
+			// The spawn was initiated, which is not proof of a UI: it may die
+			// before its first poll. Watch for the first heartbeat.
 			armBridgeWatchdog();
 		} catch (error) {
 			clearBridgeWatchdog();
 			releaseLaunchClaim();
+			consecutiveFailedLaunches += 1;
 			const message = error instanceof Error ? error.message : String(error);
 			const target = launched ? `${launched.command} ${launched.args.join(" ")}`.trim() : "Blender";
 			console.error(`[pi-blender] warning: failed to launch Blender (${target}): ${message}`);

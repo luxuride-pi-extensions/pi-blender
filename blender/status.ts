@@ -43,7 +43,9 @@ export async function blenderBridgeStatus(
 	const busy = lock !== null || pendingRequests > 0;
 	const headless = resolveRunBudget();
 	const bridgeLine = !alive
-		? "The live Blender UI is not running (stale or missing heartbeat). The next blender_* call will cold-launch it and may take up to ~120 s."
+		? isWatchWindowAuthorized()
+			? "The live Blender UI is authorized but not currently responding (starting, crashed, or closed)."
+			: "The live Blender UI is not running. Tools run headlessly until /blender-watch opens a watch window."
 		: busy
 			? "The live Blender UI is busy with another request. Wait for it to finish before mutating the scene; concurrent requests interleave in one shared session."
 			: "The live Blender UI is idle and ready.";

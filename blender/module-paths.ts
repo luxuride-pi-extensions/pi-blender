@@ -74,12 +74,10 @@ export function planCheckpointRetention(latestIteration: number, keep = DEFAULT_
 export async function pruneOldModuleRuns(
 	workspacePath: string,
 	moduleName: string,
-	latestIteration: number,
+	_latestIteration: number,
 	keep = DEFAULT_CHECKPOINT_RETENTION,
 ): Promise<number[]> {
-	const prunable = planCheckpointRetention(latestIteration, keep);
-	if (prunable.length === 0) return [];
-	const wanted = new Set(prunable.map((iteration) => getRunDirName(iteration)));
+	const window = Math.max(1, Math.trunc(keep));
 	const runsRoot = join(getModuleDir(workspacePath, moduleName), "runs");
 	let entries: string[];
 	try {
@@ -87,10 +85,17 @@ export async function pruneOldModuleRuns(
 	} catch {
 		return [];
 	}
-	const removed: number[] = [];
+	const numeric: Array<{ entry: string; iteration: number }> = [];
 	for (const entry of entries) {
+		if (!/^\d+$/.test(entry)) continue;
 		const iteration = Number.parseInt(entry, 10);
-		if (!wanted.has(entry) || !Number.isFinite(iteration)) continue;
+		if (!Number.isFinite(iteration)) continue;
+		numeric.push({ entry, iteration });
+	}
+	numeric.sort((a, b) => b.iteration - a.iteration);
+	const toRemove = numeric.slice(window);
+	const removed: number[] = [];
+	for (const { entry, iteration } of toRemove) {
 		try {
 			await rm(join(runsRoot, entry), { recursive: true, force: true });
 			removed.push(iteration);
@@ -156,16 +161,17 @@ export function getRunDir(workspacePath: string, moduleName: string, iteration: 
  * relative to BLEND_PATH therefore behaves the same either way.
  */
 export function buildModuleScriptPreamble(workspacePath: string, blendPath: string, moduleName: string): string {
+	const safeComment = (value: string) => value.replace(/[\r\n]+/g, " ");
 	return [
 		"# --- pi-blender module preamble (do not edit) ---",
-		`# workspace: ${workspacePath}`,
-		`# module: ${moduleName}`,
+		`# workspace: ${safeComment(workspacePath)}`,
+		`# module: ${safeComment(moduleName)}`,
 		``,
 		"import bpy",
 		``,
-		`WORKSPACE_PATH = r"${workspacePath}"`,
-		`BLEND_PATH = r"${blendPath}"`,
-		`MODULE_NAME = r"${moduleName}"`,
+		`WORKSPACE_PATH = ${JSON.stringify(workspacePath)}`,
+		`BLEND_PATH = ${JSON.stringify(blendPath)}`,
+		`MODULE_NAME = ${JSON.stringify(moduleName)}`,
 		``,
 		"# --- end preamble ---",
 		``,

@@ -1,9 +1,7 @@
 name: release
 
-# Publishes a GitHub Release from a git tag. There is deliberately no `npm
-# publish` step, because every package here is `"private": true` -- npm refuses
-# to publish a private package, and unsetting it to get a publish through would
-# trade a correct manifest for a working script.
+# Publishes a GitHub Release (and, when not already present, the npm package)
+# from a git tag.
 #
 # What pi actually installs is the CLONE, not the tarball. `installGit()`
 # (dist/core/package-manager.js) does `git clone <repo> <dir>`, an optional
@@ -114,9 +112,11 @@ jobs:
       # release whose contents do not match its version, and the only way to
       # find out is to diff two tarballs later.
       - name: the tag must be on the checked-out commit
+        env:
+          WANT_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          want="${{ steps.tag.outputs.tag }}"
+          want="$WANT_TAG"
           got="$(git tag --points-at HEAD | grep -x "$want" || true)"
           if [ -z "$got" ]; then
             echo "tag $want is not on $(git rev-parse HEAD); a release must be cut from the commit it names" >&2
@@ -131,17 +131,20 @@ jobs:
       # Both read the SAME package.json, so neither can drift from the other.
       - name: the tag and the package version must agree
         id: version
+        env:
+          WANT_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
           name="$(node -p 'require("./package.json").name')"
           version="$(node -p 'require("./package.json").version')"
-          tag="${{ steps.tag.outputs.tag }}"
+          tag="$WANT_TAG"
           if [ "$tag" != "v$version" ]; then
             echo "tag $tag does not match package.json version $version (expected v$version)" >&2
             echo "Bump the version and commit it BEFORE tagging; the tag is not the place to bump." >&2
             exit 1
           fi
           echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "Releasing $name $version"
 
       # Verified here, at the moment of publishing, rather than only in CI on
@@ -338,14 +341,21 @@ jobs:
             const ALWAYS_SHIP = ["core/", "scripts/", "agents/"];
             const SKILL_DIRS = {
               "pi-blender": ["blender/skills"],
+              "@luxuride-pi/blender": ["blender/skills"],
               "pi-unity-vrchat": ["unity/skills"],
+              "@luxuride-pi/unity-vrchat": ["unity/skills"],
               "pi-unity-blender": ["skills"],
+              "@luxuride-pi/unity-blender": ["skills"],
             };
             const MODULE_DIRS = {
               "pi-blender": ["blender/"],
+              "@luxuride-pi/blender": ["blender/"],
               "pi-unity-vrchat": ["unity/"],
+              "@luxuride-pi/unity-vrchat": ["unity/"],
               "pi-unity-blender": ["binder/"],
+              "@luxuride-pi/unity-blender": ["binder/"],
               "pi-manager-core": ["shared/"],
+              "@luxuride-pi/manager-core": ["shared/"],
             };
             const runtime = [
               ...ALWAYS_SHIP,
@@ -426,9 +436,17 @@ jobs:
         run: npm install -g npm@11
 
       - name: publish to npm
+        env:
+          PKG_NAME: ${{ steps.version.outputs.name }}
+          PKG_VERSION: ${{ steps.version.outputs.version }}
         run: |
+          set -euo pipefail
           npm --version
-          npm publish --access public --provenance
+          if npm view "$PKG_NAME@$PKG_VERSION" version >/dev/null 2>&1; then
+            echo "$PKG_NAME@$PKG_VERSION is already published on npm; skipping publish."
+          else
+            npm publish --access public --provenance
+          fi
 
       # Notes are generated, not required from the tagger. A release whose
       # description is empty still renders correctly, and a workflow that
@@ -437,9 +455,13 @@ jobs:
       # default: it is what actually changed.
       - name: write the release notes
         id: notes
+        env:
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ steps.tag.outputs.tag }}"
+          tag="$TAG"
+          repo="${GITHUB_REPOSITORY#*/}"
+          tgz="$(basename "$(ls ./*.tgz | head -1)")"
           previous="$(git describe --tags --abbrev=0 "${tag}^" \
             2>/dev/null || true)"
           {
@@ -458,15 +480,13 @@ jobs:
             echo "## Install"
             echo
             echo '```bash'
-            name="${{ steps.version.outputs.name }}"
-            version="${{ steps.version.outputs.version }}"
-            echo "pi install git:github.com/luxuride-pi-extensions/$name@$tag"
+            echo "pi install git:github.com/luxuride-pi-extensions/$repo@$tag"
             echo '```'
             echo
             echo "Or as a package, for an offline install:"
             echo
             echo '```bash'
-            echo "npm install --legacy-peer-deps ./$name-$version.tgz"
+            echo "npm install --legacy-peer-deps ./$tgz"
             echo '```'
             echo
             echo "The extension is TypeScript loaded from source;"

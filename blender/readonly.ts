@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { requestLiveBlenderReadOnlyPython } from "./bridge.js";
@@ -21,7 +22,12 @@ export async function blenderReadOnlyPython(options: ReadOnlyPythonOptions): Pro
 		signal: options.signal,
 	});
 	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
-	const runDir = join(manifest.workspacePath, "runs", "ad-hoc", `readonly-${Date.now()}-${process.pid}`);
+	const runDir = join(
+		manifest.workspacePath,
+		"runs",
+		"ad-hoc",
+		`readonly-${Date.now()}-${process.pid}-${randomUUID().slice(0, 8)}`,
+	);
 	await mkdir(runDir, { recursive: true });
 	const scriptPath = join(runDir, "script.py");
 	// Kept next to the run so a refusal can be read against the exact text that

@@ -18,7 +18,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
 
-import { BRIDGE_ASSETS_DIR, loadTs } from "./paths.mjs";
+import { BRIDGE_ASSETS_DIR, detectBlenderArgv, loadTs } from "./paths.mjs";
 
 // The extension is TypeScript with NodeNext ".js" specifiers, so the modules
 // are loaded through jiti — the same loader pi uses. A direct `.ts` import
@@ -254,7 +254,7 @@ test("image probe: tolerance absorbs a near-background gradient", async (t) => {
 	const dir = boxes.create();
 	// A 20x20 image at value 5/255: essentially background, but not exactly.
 	writeFileSync(join(dir, "near.png"), encodePng(20, 20, solid(20, 20, 5, 5, 5)));
-	const strict = await withManifest(dir, () => blenderImageProbe({ cwd: dir, workspace: dir, path: "near.png" }));
+	const strict = await withManifest(dir, () => blenderImageProbe({ cwd: dir, workspace: dir, path: "near.png", tolerance: 0 }));
 	assert.equal(strict.subjectPixelCount, 400);
 	const loose = await withManifest(dir, () =>
 		blenderImageProbe({ cwd: dir, workspace: dir, path: "near.png", tolerance: 0.05 }),
@@ -487,11 +487,7 @@ const PARITY_SKIP = (() => {
 
 /** Blender, as a command prefix, when this machine has one. */
 function blenderCommand() {
-	for (const candidate of [["flatpak", "run", "org.blender.Blender"], ["blender"]]) {
-		const found = spawnSync(candidate[0], [...candidate.slice(1), "--version"], { encoding: "utf-8", timeout: 60_000 });
-		if (!found.error && found.status === 0) return candidate;
-	}
-	return null;
+	return detectBlenderArgv();
 }
 
 /** Every leaf where the two stats disagree by more than the parity tolerance. */
