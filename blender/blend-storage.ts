@@ -8,14 +8,29 @@
  * rather than left looking like corruption.
  */
 
-import { constants } from "node:fs";
+import { constants, realpathSync } from "node:fs";
 import { copyFile, rm, stat } from "node:fs/promises";
-import { isAbsolute, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { updateManifest } from "./workspace.js";
 import type { BlenderWorkspaceManifest } from "./types.js";
 
+function canonicalPath(targetPath: string): string {
+	const abs = resolve(targetPath);
+	try {
+		return realpathSync(abs);
+	} catch {
+		try {
+			return join(realpathSync(dirname(abs)), relative(dirname(abs), abs));
+		} catch {
+			return abs;
+		}
+	}
+}
+
 function isInside(root: string, path: string): boolean {
-	const rel = relative(root, path);
+	const realRoot = canonicalPath(root);
+	const realPath = canonicalPath(path);
+	const rel = relative(realRoot, realPath);
 	return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
@@ -143,10 +158,13 @@ export async function planBlendStorage(
 
 	const branches: BlendStorageCandidate[] = [];
 	if (options.includeBranches) {
+		const seenBranches = new Set<string>();
 		for (const entry of branchMeta) {
+			if (seenBranches.has(entry.path)) continue;
 			if (!isInside(manifest.workspacePath, entry.path)) continue;
 			const info = await stat(entry.path).catch(() => undefined);
 			if (!info?.isFile()) continue;
+			seenBranches.add(entry.path);
 			branches.push({ path: entry.path, bytes: info.size, module: entry.module, iteration: entry.iteration, kind: "branch" });
 		}
 	}
@@ -172,15 +190,23 @@ export async function removeBlendStorage(candidates: BlendStorageCandidate[]): P
 export async function retireAppliedBranches(manifestPath: string, manifest: BlenderWorkspaceManifest): Promise<number> {
 	const live = new Set(
 		(manifest.branchRuns ?? [])
-			.filter((run) => run.status === "staged" || run.status === "blocked" || run.status === "unchanged")
+			.filter(
+				(run) =>
+					run.status === "running" ||
+					run.status === "staged" ||
+					run.status === "blocked" ||
+					run.status === "unchanged",
+			)
 			.map((run) => run.branchPath),
 	);
 	const retired: string[] = [];
+	const removedSet = new Set<string>();
 	for (const run of manifest.branchRuns ?? []) {
 		if (run.status !== "applied" || run.branchRetired) continue;
-		if (live.has(run.branchPath)) continue;
-		if (run.branchPath !== manifest.blendPath && isInside(manifest.workspacePath, run.branchPath)) {
+		if (live.has(run.branchPath) || removedSet.has(run.branchPath)) continue;
+		if (resolve(run.branchPath) !== resolve(manifest.blendPath) && isInside(manifest.workspacePath, run.branchPath)) {
 			await rm(run.branchPath, { force: true }).catch(() => undefined);
+			removedSet.add(run.branchPath);
 			retired.push(run.branchPath);
 		}
 	}
@@ -197,7 +223,13 @@ export async function markBranchRetired(manifestPath: string, paths: string[]): 
 	await updateManifest(manifestPath, (current) => {
 		const live = new Set(
 			(current.branchRuns ?? [])
-				.filter((run) => run.status === "staged" || run.status === "unchanged")
+				.filter(
+					(run) =>
+						run.status === "running" ||
+						run.status === "staged" ||
+						run.status === "blocked" ||
+						run.status === "unchanged",
+				)
 				.map((run) => run.branchPath),
 		);
 		for (const run of current.branchRuns ?? []) {

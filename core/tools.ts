@@ -8,7 +8,7 @@
 import { Type } from "typebox";
 import { DEFAULT_MODULE_TIMEOUT_SECONDS } from "../blender/types.js";
 import { blenderBlockoutGenerate } from "../blender/blockout.js";
-import type { AssetExportOptions, CameraFrontAxis, CameraProfile, CameraShotKind, ImportFormat } from "../blender/types.js";
+import type { AssetExportOptions, BranchRunOptions, CameraFrontAxis, CameraProfile, CameraShotKind, ImportFormat } from "../blender/types.js";
 import { searchReferenceSources, type ReferenceSource } from "../blender/reference-sources.js";
 import { formatTimings } from "../blender/timings.js";
 import type { CoreToolDefinition, CoreToolContext, CoreToolResult } from "./types.js";
@@ -96,7 +96,7 @@ export const blenderWorkspaceInitTool: CoreToolDefinition = {
 	),
 	continueExisting: Type.Optional(
 		Type.Boolean({
-			description: 'When true, require.',
+			description: 'When true, require existing workspace.',
 			default: false,
 		}),
 	),
@@ -128,31 +128,31 @@ export const blenderExecutePythonTool: CoreToolDefinition = {
 		openWorldHint: true,
 	},
 	description:
-	'Copy a Blender Python script into a run directory, execute it inside. Full rules: skill `blender-live-state`.',
+	'Copy a Python script into a run directory and execute it in Blender. Full rules: skill `blender-live-state`.',
 	parameters: Type.Object({
 	workspace: Type.String({
-		description: 'Explicit workspace path.',
+		description: 'Workspace path.',
 	}),
 	script_path: Type.String({
 		description:
-			'Path.',
+			'Script file path.',
 	}),
 	saveBefore: Type.Optional(
 		Type.Boolean({
-			description: 'If true, copy.',
+			description: 'Copy blend before running.',
 			default: false,
 		}),
 	),
 	saveAfter: Type.Optional(
 		Type.Boolean({
-			description: 'If true, save.',
+			description: 'Save blend after running.',
 			default: true,
 		}),
 	),
 	claimIteration: Type.Optional(
 		Type.Boolean({
 			description:
-				'If false, run without claiming.',
+				'Skip claiming an iteration when false.',
 			default: true,
 		}),
 	),
@@ -333,7 +333,7 @@ export const blenderSceneInfoTool: CoreToolDefinition = {
 		openWorldHint: false,
 	},
 	description:
-'Read the workspace blend file as it was last SAVED, and return its structure: scene content (objects. Full rules: skill `blender-analyze`.',
+'Read the saved workspace blend and return its scene structure. Full rules: skill `blender-analyze`.',
 	parameters: Type.Object({
 	workspace: Type.String({
 		description: 'Explicit workspace path.',
@@ -505,7 +505,7 @@ export const blenderSaveViewTool: CoreToolDefinition = {
 	}),
 	source: Type.String({
 		description:
-			'Either "active-camera".',
+			'Either "active-camera" or a camera name.',
 	}),
 	camera_name: Type.Optional(
 		Type.String({
@@ -646,15 +646,15 @@ export const blenderModuleRunTool: CoreToolDefinition = {
 	'Run a workspace module: checkpoint model.blend, execute the script, and stage the branch for apply. Full rules: skill `blender-modules`.',
 	parameters: Type.Object({
 	workspace: Type.String({
-		description: 'Explicit workspace path.',
+		description: 'Workspace path.',
 	}),
 	moduleName: Type.String({
 		description:
-			'Module name (lowercase letters, digits, and underscores).',
+			'Module name (lowercase letters, digits, and dashes).',
 	}),
 	render: Type.Optional(
 		Type.Boolean({
-			description: 'Capture.',
+			description: 'Capture render after running.',
 			default: true,
 		}),
 	),
@@ -809,15 +809,15 @@ export const blenderBranchRunTool: CoreToolDefinition = {
 	'Run a workspace module HEADLESSLY against its own private copy of model.blend. Full rules: skill `blender-modules`.',
 	parameters: Type.Object({
 	workspace: Type.String({
-		description: 'Explicit workspace path.',
+		description: 'Workspace path.',
 	}),
 	moduleName: Type.String({
 		description:
-			'Module name (lowercase letters, digits, and underscores).',
+			'Module name (lowercase letters, digits, and dashes).',
 	}),
 	render: Type.Optional(
 		Type.Boolean({
-			description: 'Render.',
+			description: 'Render after running.',
 			default: true,
 		}),
 	),
@@ -914,10 +914,17 @@ export const blenderBranchRunTool: CoreToolDefinition = {
 			description: 'Sample count override for Cycles renders.',
 		}),
 	),
+	renderEngine: Type.Optional(
+		Type.String({
+			description: 'Render engine.',
+			enum: ["cycles", "eevee"],
+		}),
+	),
 	timeoutSeconds: Type.Optional(
 		Type.Number({
 			description: 'Execution timeout in seconds.',
 			default: 300,
+			minimum: 1,
 		}),
 	),
 }),
@@ -939,6 +946,7 @@ export const blenderBranchRunTool: CoreToolDefinition = {
 		referenceId: params.referenceId,
 		resolution: params.resolution,
 		samples: params.samples,
+		renderEngine: params.renderEngine as BranchRunOptions["renderEngine"],
 		timeoutSeconds: params.timeoutSeconds,
 		signal: context?.signal,
 	});
@@ -1240,7 +1248,7 @@ export const blenderLogCritiqueTool: CoreToolDefinition = {
 	}),
 	validity: Type.Number({
 		description:
-			'Is.',
+			'Category validity (0-2).',
 		minimum: 0,
 		maximum: 2,
 	}),
@@ -1264,7 +1272,7 @@ export const blenderLogCritiqueTool: CoreToolDefinition = {
 	rejectReason: Type.Optional(
 		Type.String({
 			description:
-				'Reject the asset outright, whatever it.',
+				'Reject outright regardless of score.',
 		}),
 	),
 	partChecklist: Type.Optional(
@@ -1332,7 +1340,7 @@ export const blenderRankAssetsTool: CoreToolDefinition = {
 	minScore: Type.Optional(
 		Type.Number({
 			description:
-				'Score.',
+				'Minimum score filter.',
 		}),
 	),
 }),
@@ -1342,6 +1350,7 @@ export const blenderRankAssetsTool: CoreToolDefinition = {
 		workspace: params.workspace,
 		topFraction: params.topFraction,
 		minScore: params.minScore,
+		signal: context?.signal,
 	});
 
 	const lines = [
@@ -1449,6 +1458,7 @@ export const blenderRecordIterationFactTool: CoreToolDefinition = {
 		statement: params.statement,
 		source: params.source,
 		iteration: params.iteration,
+		signal: context?.signal,
 	});
 
 	return {
@@ -1510,7 +1520,7 @@ export const blenderExportAssetTool: CoreToolDefinition = {
 	allowUnfinalized: Type.Optional(
 		Type.Boolean({
 			description:
-				'Export.',
+				'Allow exporting unfinalized build.',
 		}),
 	),
 	validationProfile: Type.Optional(
@@ -1532,6 +1542,7 @@ export const blenderExportAssetTool: CoreToolDefinition = {
 		animations: params.animations,
 		allowUnfinalized: params.allowUnfinalized,
 		validationProfile: params.validationProfile as AssetExportOptions["validationProfile"],
+		signal: context?.signal,
 	});
 
 	const validationLines: string[] = [];
@@ -1573,7 +1584,7 @@ export const blenderImportAssetTool: CoreToolDefinition = {
 	description:
 	'Import an external 3D asset (obj, stl, gltf/glb, fbx) into the workspace blend. Full rules: skill `blender-create`.',
 	parameters: Type.Object({
-	workspace: Type.String({ description: 'Explicit workspace path.' }),
+	workspace: Type.String({ description: 'Workspace path.' }),
 	path: Type.String({ description: 'Path to the 3D asset file to import (obj, stl, gltf, glb, or fbx).' }),
 	format: Type.Optional(
 		Type.String({
@@ -1586,11 +1597,6 @@ export const blenderImportAssetTool: CoreToolDefinition = {
 			description: 'Optional asset name or object name prefix.',
 		}),
 	),
-	allowedPaths: Type.Optional(
-		Type.Array(Type.String(), {
-			description: 'Allowed directories.',
-		}),
-	),
 }),
 	execute: async (params, context?: CoreToolContext): Promise<CoreToolResult> => {
 	const result = await blenderImportAsset({
@@ -1599,7 +1605,7 @@ export const blenderImportAssetTool: CoreToolDefinition = {
 		path: params.path,
 		format: params.format as ImportFormat | undefined,
 		name: params.name,
-		allowedPaths: params.allowedPaths,
+		signal: context?.signal,
 	});
 
 	if (!result.success) {
@@ -1611,6 +1617,7 @@ export const blenderImportAssetTool: CoreToolDefinition = {
 				},
 			],
 			details: result,
+			isError: true,
 		};
 	}
 
@@ -1648,6 +1655,7 @@ export const blenderBlockoutGenerateTool: CoreToolDefinition = {
 	license: Type.String({ description: 'Licence id, e.g. CC0-1.0.' }),
 	prompt: Type.Optional(Type.String({ description: 'Prompt.' })),
 	imagePath: Type.Optional(Type.String({ description: 'Ref image.' })),
+	id: Type.Optional(Type.String({ description: 'Blockout id.' })),
 	seed: Type.Optional(Type.Number({ description: 'Seed.' })),
 	targetBounds: Type.Optional(
 		Type.Object({ x: Type.Number(), y: Type.Number(), z: Type.Number() }, { description: 'Box size, m.' }),
@@ -1659,6 +1667,7 @@ export const blenderBlockoutGenerateTool: CoreToolDefinition = {
 		cwd: context?.cwd ?? process.cwd(),
 		workspace: params.workspace,
 		provider: params.provider,
+		id: params.id,
 		path: params.path,
 		workflow: params.workflow as Record<string, unknown> | undefined,
 		license: params.license,
@@ -1669,7 +1678,11 @@ export const blenderBlockoutGenerateTool: CoreToolDefinition = {
 		async: params.async,
 		signal: context?.signal,
 	});
-	return { content: [{ type: "text", text: formatJsonResult(result) }], details: result };
+	return {
+		content: [{ type: "text", text: formatJsonResult(result) }],
+		details: result,
+		...(result.success ? {} : { isError: true }),
+	};
 	},
 };
 
@@ -2197,7 +2210,7 @@ export const blenderCompareTool: CoreToolDefinition = {
 		openWorldHint: true,
 	},
 	description:
-	'Render the PREVIOUS generation of a subject beside the current one on a single labelled sheet, so. Full rules: skill `blender-analyze`.',
+	'Render the previous generation beside the current one on a labelled sheet. Full rules: skill `blender-analyze`.',
 	parameters: Type.Object({
 	workspace: Type.String({
 		description: 'Explicit workspace path.',
@@ -2209,26 +2222,27 @@ export const blenderCompareTool: CoreToolDefinition = {
 	baselineBlendPath: Type.Optional(
 		Type.String({
 			description:
-				'The generation.',
+				'Baseline blend path.',
 		}),
 	),
 	baselineLabel: Type.Optional(
 		Type.String({
 			description:
-				'What.',
+				'Baseline label.',
 		}),
 	),
 	currentLabel: Type.Optional(
 		Type.String({
-			description: 'What to call the current generation.',
+			description: 'Current generation label.',
 		}),
 	),
-	views: Type.Array(Type.String(), {
-		minItems: 1,
-		maxItems: 4,
-		description:
-			'Preset view names, same as blender_montage.',
-	}),
+	views: Type.Optional(
+		Type.Array(Type.String(), {
+			maxItems: 4,
+			description:
+				'Preset view names; omit to reuse packet.',
+		}),
+	),
 	subject: Type.Optional(
 		Type.Array(Type.String(), {
 			description:
@@ -2425,10 +2439,10 @@ export const blenderJobStatusTool: CoreToolDefinition = {
 		openWorldHint: false,
 	},
 	description:
-	'Check the state, execution progress. Full rules: skill `blender-modules`.',
+	'Check state and progress of a deferred job. Full rules: skill `blender-modules`.',
 	parameters: Type.Object({
 	jobId: Type.String({
-		description: 'The unique job identifier returned when.',
+		description: 'Deferred job id.',
 	}),
 }),
 	execute: async (params, _context?: CoreToolContext): Promise<CoreToolResult> => {
@@ -2452,25 +2466,26 @@ export const blenderWorkspacePruneTool: CoreToolDefinition = {
 	description:
 	'Report or remove old iteration renders that no module\'s newest render and no current critique depends on. Full rules: skill `blender-modules`.',
 	parameters: Type.Object({
-		workspace: Type.String({ description: 'Explicit workspace path.' }),
+		workspace: Type.String({ description: 'Workspace path.' }),
 		dryRun: Type.Optional(
 			Type.Boolean({
-				description: 'Report what would be removed without.',
+				description: 'Report without deleting.',
 			}),
 		),
 		keepIterations: Type.Optional(
 			Type.Number({
-				description: 'How many of the newest iterations to keep.',
+				description: 'How many newest iterations to keep.',
+				minimum: 1,
 			}),
 		),
 		includeCheckpoints: Type.Optional(
 			Type.Boolean({
-				description: 'Also plan old run checkpoints over.',
+				description: 'Include old checkpoints over budget.',
 			}),
 		),
 		includeBranches: Type.Optional(
 			Type.Boolean({
-				description: 'Also plan applied branch copies whose.',
+				description: 'Include retired branch copies.',
 			}),
 		),
 	}),
@@ -2482,6 +2497,7 @@ export const blenderWorkspacePruneTool: CoreToolDefinition = {
 			keepIterations: params.keepIterations,
 			includeCheckpoints: params.includeCheckpoints,
 			includeBranches: params.includeBranches,
+			signal: context?.signal,
 		});
 		return {
 			content: [{ type: "text", text: result.note }],
@@ -2503,11 +2519,11 @@ export const blenderJobCancelTool: CoreToolDefinition = {
 	'Cancel a deferred Blender job that is still running (render, montage or compare dispatched with async: true). Full rules: skill `blender-modules`.',
 	parameters: Type.Object({
 	jobId: Type.String({
-		description: 'The unique job identifier returned when.',
+		description: 'Deferred job id.',
 	}),
 	reason: Type.Optional(
 		Type.String({
-			description: 'Why the job is being cancelled, stored.',
+			description: 'Cancellation reason.',
 		}),
 	),
 }),

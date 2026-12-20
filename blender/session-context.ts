@@ -44,7 +44,9 @@ result = {
     },
     "objectCount": len(bpy.data.objects),
 }
-print("PI_BLENDER_JSON:" + json.dumps(result))
+print("__PI_BLENDER_JSON_START__")
+print(json.dumps(result))
+print("__PI_BLENDER_JSON_END__")
 `;
 
 interface HeadlessContext {
@@ -322,7 +324,7 @@ export function formatCompactSessionContextPrompt(result: SessionContextResult):
 	// severe line fits, and a peer overwriting the file outranks a vague
 	// selection.
 	let worstIndex = -1;
-	let worstSeverity = 0;
+	let worstSeverity = -1;
 	result.warningCodes.forEach((code, index) => {
 		const severity = WARNING_SEVERITY[code];
 		if (severity > worstSeverity) {

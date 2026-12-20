@@ -58,7 +58,13 @@ import {
 } from "./blender/runtime.js";
 import { BLENDER_TOOLS } from "./core/tools.js";
 import { requestLiveBlenderShutdown } from "./blender/bridge.js";
-import { isLiveBridgeAlive, requestWatchWindowLaunch, restartBridgeSupervisor } from "./launch.js";
+import {
+	isLiveBridgeAlive,
+	requestWatchWindowLaunch,
+	restartBridgeSupervisor,
+	stopBridgeSupervisor,
+	unauthorizeWatchWindow,
+} from "./launch.js";
 import { getBlenderBridgeDir, getManagerPrompt } from "./config.js";
 import { blenderToolRefusal } from "./blender/agent-policy.js";
 import { loadManagerCore } from "./manager-core.js";
@@ -341,7 +347,7 @@ const managerMode = core.createManagerMode({
 		}
 
 		if (event.toolName === "read") {
-			const path = typeof event.input.path === "string" ? event.input.path : "";
+			const path = typeof event.input?.path === "string" ? event.input.path : "";
 			if (IMAGE_READ_EXTENSIONS.has(extname(path).toLowerCase())) {
 				return {
 					block: true,
@@ -441,8 +447,10 @@ export default function piBlenderExtension(pi: ExtensionAPI) {
 			// reload is guaranteed to reach. Re-arming here is what keeps a reload
 			// from ending up with two supervisors: whichever module instance is
 			// live ends up with exactly one, whether the reload reused this one or
-			// built a new one.
-			restartBridgeSupervisor();
+			// built a new one. Do not inherit supervision across `/new`.
+			if (event?.reason === "reload" || isLiveBridgeAlive()) {
+				restartBridgeSupervisor();
+			}
 		});
 
 		// Release this instance's Blender when the PROCESS is ending. Only for
@@ -488,7 +496,15 @@ export default function piBlenderExtension(pi: ExtensionAPI) {
 			// UI's lifetime, whatever it is. Deliberately a TEST and not an
 			// isManagerSession() call: manager mode is irrelevant here, and a
 			// child of an engaged session must still be exempt.
-			if (core.readActiveAgentName(ctx.getSystemPrompt()) !== null) return;
+			let activeAgent: string | null = null;
+			try {
+				activeAgent = core.readActiveAgentName(ctx.getSystemPrompt());
+			} catch {
+				activeAgent = null;
+			}
+			if (process.env.PI_SUBAGENT_CHILD === "1" || activeAgent !== null) return;
+			stopBridgeSupervisor();
+			unauthorizeWatchWindow();
 			// A pi that never launched a UI has nothing to release, and asking
 			// would cold-launch one purely to shut it down.
 			if (!isLiveBridgeAlive()) return;

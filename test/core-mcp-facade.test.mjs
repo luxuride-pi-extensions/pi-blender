@@ -181,11 +181,11 @@ test("MCP server handles ping and notifications", async () => {
 
 const { CAPABILITY_BUNDLES } = await loadTs("../blender/agent-policy.ts");
 
-// Read plus review, in bundle order with duplicates removed: the default
-// surface is derived, never listed by hand.
+// Read plus review, in bundle order with duplicates removed, minus arbitrary
+// Python execution (`blender_read_only_python`), which requires explicit opt-in.
 const EXPECTED_DEFAULT_NAMES = [
 	...new Set([...CAPABILITY_BUNDLES["blender.read"], ...CAPABILITY_BUNDLES["blender.review"]]),
-];
+].filter((name) => name !== "blender_read_only_python");
 const MUTATING_BUNDLES = ["blender.author", "blender.assemble", "blender.manage"];
 
 test("MCP server tools/list returns the read and review bundles by default", async () => {
@@ -255,7 +255,16 @@ test("mutating bundles are reachable only by opt-in", async () => {
 	// An explicit option beats the environment: a programmatic caller states its
 	// intent more precisely than the shell it happens to run in.
 	const both = createMcpServer({ bundles: ["blender.read"], env: { PI_BLENDER_MCP_BUNDLES: "blender.manage" } });
-	assert.deepEqual(both.tools.map((tool) => tool.name), [...CAPABILITY_BUNDLES["blender.read"]]);
+	assert.deepEqual(
+		both.tools.map((tool) => tool.name),
+		CAPABILITY_BUNDLES["blender.read"].filter((name) => name !== "blender_read_only_python"),
+	);
+
+	// Arbitrary Python execution is opt-in unless blender.author is included.
+	const withPython = createMcpServer({ bundles: ["blender.read"], allowPython: true, env: {} });
+	assert.ok(withPython.tools.some((tool) => tool.name === "blender_read_only_python"));
+	const withPythonEnv = createMcpServer({ bundles: ["blender.read"], env: { PI_BLENDER_MCP_ALLOW_PYTHON: "1" } });
+	assert.ok(withPythonEnv.tools.some((tool) => tool.name === "blender_read_only_python"));
 });
 
 test("an unknown bundle name is a startup error naming the valid ones", () => {

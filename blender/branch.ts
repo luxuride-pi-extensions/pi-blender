@@ -22,8 +22,9 @@
  * and model.blend is left holding whichever branch was applied first.
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import { copyFile, mkdir, open, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { copyBlendFile } from "./blend-storage.js";
 import { dirname, join } from "node:path";
 import { getBridgeAssetsDir } from "../config.js";
@@ -35,7 +36,7 @@ import { recordBuildStage } from "./build-state.js";
 import { renderFactsFromStats } from "./render-facts.js";
 import { mapBackgroundRenderEngine } from "./render.js";
 import { parseLockHolderPid, pidIsRunning } from "./liveness.js";
-import { reclaimLockIfUnchanged } from "./lock-reclaim.js";
+import { publishLockAtomically, reclaimLockIfUnchanged } from "./lock-reclaim.js";
 import { DEFAULT_MODULE_TIMEOUT_SECONDS } from "./types.js";
 import type {
 	BlenderBranchRunRecord,
@@ -239,6 +240,8 @@ changed = content_changed(before, after)
 
 touched_objects = delta["touchedObjects"]
 touched_materials = delta["touchedMaterials"]
+apply_materials = [m for m in touched_materials if m in after["materials"]]
+removed_materials = [m for m in touched_materials if m not in after["materials"]]
 # Images are content too: a paint module can change only pixels. Only images a
 # touched material actually references are merged, so an unrelated scratch image
 # does not travel with the branch.
@@ -804,7 +807,12 @@ if exit_code == 0 and packet_dir and render_result:
             reference_copy = os.path.join(packet_dir, "reference" + os.path.splitext(reference_path)[1])
             shutil.copyfile(reference_path, reference_copy)
             panel_files.append({"name": "reference", "label": "REFERENCE - NOT A GENERATION", "file": reference_copy})
-            packet["reference"] = {"path": reference_copy, "caption": payload.get("referenceCaption")}
+            packet["reference"] = {
+                "id": payload.get("referenceId"),
+                "path": reference_copy,
+                "sourcePath": reference_path,
+                "caption": payload.get("referenceCaption"),
+            }
         compare_path = None
         # A reference is not a baseline: on a first generation the sheet would
         # claim a photograph is iteration N-1. Compose only once there is a
@@ -842,6 +850,8 @@ print(json.dumps({
     "changed": changed,
     "touchedObjects": touched_objects,
     "touchedMaterials": touched_materials,
+    "applyMaterials": apply_materials,
+    "removedMaterials": removed_materials,
     "touchedWorlds": delta.get("touchedWorlds") or [],
     "sceneChanged": bool(delta.get("sceneChanged")),
     "applyImages": apply_images,
@@ -878,6 +888,8 @@ interface BranchRunPayload {
 	preflightOverridden: boolean;
 	touchedObjects: string[];
 	touchedMaterials: string[];
+	applyMaterials?: string[];
+	removedMaterials?: string[];
 	touchedWorlds: string[];
 	sceneChanged: boolean;
 	applyImages: string[];
@@ -1032,11 +1044,18 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 	// from BEFORE the checkpoint is read. Otherwise an apply can land between the
 	// copy and the lock, and a failed run would roll the checkpoint over it.
 	let releaseDirectLock: (() => Promise<void>) | undefined;
+	let iterationReleased = false;
+	const releaseIterationOnce = async () => {
+		if (iterationReleased) return;
+		iterationReleased = true;
+		await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+	};
+	let keepCheckpointOnError = false;
 	if (direct) {
 		try {
 			releaseDirectLock = await acquireApplyLock(manifest.manifestPath, { signal: options.signal });
 		} catch (error) {
-			await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+			await releaseIterationOnce();
 			throw error;
 		}
 	}
@@ -1051,7 +1070,8 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 	} catch (error) {
 		if (!direct) await rm(branchPath, { force: true }).catch(() => undefined);
 		await rm(checkpointPath, { force: true }).catch(() => undefined);
-		await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+		await removeRunningBranchRun(manifest.manifestPath, moduleName, sequence).catch(() => undefined);
+		await releaseIterationOnce();
 		await releaseDirectLock?.();
 		throw error;
 	}
@@ -1074,7 +1094,10 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 	// known until the script has run, so it is chosen inside that same process
 	// from `cameras` rather than guessed at here.
 	let requestedCameraName: string | undefined;
-	const savedView = options.view ? manifest.savedViews[options.view] : undefined;
+	const savedView =
+		options.view && Object.hasOwn(manifest.savedViews, options.view)
+			? manifest.savedViews[options.view]
+			: undefined;
 	if (savedView) {
 		requestedCameraName = getSavedViewCameraObjectName(savedView) ?? undefined;
 	} else if (options.view && options.view !== "active-camera") {
@@ -1123,11 +1146,12 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 		0,
 		...(manifest.branchRuns ?? [])
 			.filter((run) => run.status === "applied" && run.module !== moduleName)
-			.map((run) => run.sequence),
+			.map((run) => run.sequence ?? run.iteration),
 		...(manifest.moduleRuns ?? [])
 			.filter((run) => run.status === "ok" && run.name !== moduleName)
-			.map((run) => run.sequence),
+			.map((run) => run.sequence ?? run.iteration),
 	);
+	const modelStats = await stat(manifest.blendPath).catch(() => undefined);
 	// Only the fields a picture depends on. The resolved plan carries framing
 	// numbers that are recomputed per run; comparing them would force a render
 	// every time and defeat the fast path the key exists for.
@@ -1143,6 +1167,8 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 		renderEngine: options.renderEngine ?? null,
 		reviewSheet: effectiveReviewSheet,
 		scene: appliedWatermark,
+		modelMtime: modelStats ? Math.round(modelStats.mtimeMs) : null,
+		modelSize: modelStats?.size ?? null,
 	});
 	const forceRender =
 		options.forceRender === true || !previousRenderRun || previousRenderRun.renderKey !== renderKey;
@@ -1155,19 +1181,28 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 	// worth comparing against. So the previous packet is the previous branch
 	// run, applied or not.
 	const previousRun = [...(manifest.branchRuns ?? [])]
-		.filter((run) => run.module === moduleName && (run.sequence ?? run.iteration) < iteration)
+		.filter(
+			(run) =>
+				run.module === moduleName &&
+				(run.sequence ?? run.iteration) < iteration &&
+				run.reviewPacket?.dir &&
+				existsSync(run.reviewPacket.dir),
+		)
 		.sort((a, b) => (b.sequence ?? b.iteration) - (a.sequence ?? a.iteration))[0];
 	const packetDir = join(moduleDir, "iterations", getRunDirName(iteration));
-	const previousPacketDir = previousRun ? join(moduleDir, "iterations", getRunDirName(previousRun.iteration)) : null;
+	const previousPacketDir = previousRun?.reviewPacket?.dir ?? null;
 	const reference = options.referenceId
 		? (manifest.references ?? []).find((entry) => entry.id === options.referenceId)
 		: undefined;
 	let directConflict: Error | undefined;
 	let rolledBack = false;
 	const restoreCheckpoint = async (): Promise<boolean> => {
+		const tmpBlend = join(dirname(manifest.blendPath), `.model.blend.${process.pid}.${randomUUID()}.tmp`);
 		try {
-			await copyFile(checkpointPath, manifest.blendPath);
+			await copyFile(checkpointPath, tmpBlend);
+			await rename(tmpBlend, manifest.blendPath);
 		} catch {
+			await rm(tmpBlend, { force: true }).catch(() => undefined);
 			return false;
 		}
 		await utimes(manifest.blendPath, capturedAt, capturedAt).catch(() => undefined);
@@ -1191,6 +1226,7 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 				iteration,
 				packetDir,
 				previousPacketDir,
+				referenceId: reference?.id ?? null,
 				referencePath: reference?.path ?? null,
 				referenceCaption: reference?.caption ?? null,
 				// The generated run script is executed as a string, not as a file
@@ -1227,11 +1263,12 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 			if (direct) {
 				restored = await restoreCheckpoint();
 				rolledBack = true;
+				if (!restored) keepCheckpointOnError = true;
 			} else {
 				await rm(branchPath, { force: true }).catch(() => undefined);
 				await rm(checkpointPath, { force: true }).catch(() => undefined);
 			}
-			await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+			await releaseIterationOnce();
 			const outcome = direct
 				? restored
 					? "model.blend was rolled back to the pre-run checkpoint, so the failed run left no changes."
@@ -1249,23 +1286,21 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 			);
 		}
 	} catch (error) {
-		// A launch that never produced JSON leaves the branch in an unknown state
-		// UNLESS the run script marked it saved before rendering. Then the build is
-		// real, and only the picture failed: keep it so the caller can apply it.
 		const branchSaved = existsSync(join(runDir, BRANCH_SAVED_MARKER));
 		await rm(join(runDir, BRANCH_SAVED_MARKER), { force: true }).catch(() => undefined);
 		if (!branchSaved) {
 			if (!direct) await rm(branchPath, { force: true }).catch(() => undefined);
-			// Keep the checkpoint when a direct exit rollback could not restore it.
-			if (!(direct && rolledBack)) await rm(checkpointPath, { force: true }).catch(() => undefined);
+			if (!keepCheckpointOnError && !(direct && rolledBack)) {
+				await rm(checkpointPath, { force: true }).catch(() => undefined);
+			}
 		}
-		await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+		await releaseIterationOnce();
 		if (branchSaved) {
 			if (direct) {
 				if (!rolledBack) {
 					const restored = await restoreCheckpoint();
 					rolledBack = true;
-					await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+					if (!restored) keepCheckpointOnError = true;
 					throw new Error(
 						`${(error as Error).message}\n` +
 							(restored
@@ -1282,18 +1317,13 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 		throw error;
 	} finally {
 		if (direct && payload && payload.exitCode === 0) {
-			// The run has already saved model.blend. The branch path checks a staged
-			// sibling before it runs; a direct run can only check after it, because
-			// the sibling may stage while the lock is held. The safe equivalent of
-			// that refusal is to roll back and say so.
-			// Re-read the manifest: a sibling may have staged while this run had the
-			// lock, and the pre-run snapshot would not know about it.
 			const current = await loadWorkspaceManifest(options.cwd, options.workspace).catch(() => manifest);
-			const mine = new Set([...payload.applyObjects, ...payload.touchedMaterials, ...payload.removedObjects]);
+			const mine = new Set([...payload.applyObjects, ...payload.touchedMaterials, ...(payload.applyImages ?? []), ...payload.removedObjects]);
 			const others = contestableStagedRuns(current).filter((run) => run.module !== moduleName);
 			const clash = others.find((run) => recordOwnedDatablocks(run).some((name) => mine.has(name)));
 			if (clash) {
 				const restored = await restoreCheckpoint();
+				if (!restored) keepCheckpointOnError = true;
 				directConflict = new Error(
 					`Direct run for "${moduleName}" touched ${[...mine].filter((name) => recordOwnedDatablocks(clash).includes(name)).join(", ")}, ` +
 						`which staged module "${clash.module}" also owns. ` +
@@ -1305,7 +1335,7 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 		}
 	}
 	if (directConflict) {
-		await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+		await releaseIterationOnce();
 		throw directConflict;
 	}
 	if (direct && payload.blocked) {
@@ -1420,7 +1450,7 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 			"the installed bridge did not measure this render, so the run carries no material or exposure facts; upgrade the bridge to have the render measure its own output.",
 		);
 	}
-	if (renderFacts && !(await attachRenderFacts(payload.reviewPacket, renderFacts))) {
+	if (renderFacts && !renderSkipped && !(await attachRenderFacts(payload.reviewPacket, renderFacts))) {
 		warnings.push(
 			"the run's packet.json could not be updated with the measured render facts; they are in this result only, and a reader of the packet will not see them.",
 		);
@@ -1440,6 +1470,8 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 		appliedAt: direct ? nowIso() : undefined,
 		touchedObjects: payload.touchedObjects,
 		touchedMaterials: payload.touchedMaterials,
+		applyMaterials: payload.applyMaterials,
+		removedMaterials: payload.removedMaterials,
 		applyImages: payload.applyImages,
 		addedObjects: payload.addedObjects,
 		removedObjects: payload.removedObjects,
@@ -1466,50 +1498,46 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 		timings,
 	};
 
-	await updateManifest(
-		manifest.manifestPath,
-		(current) => {
-			current.branchRuns = appendBranchRun(
+	await updateManifest(manifest.manifestPath, (current) => {
+		current.branchRuns = appendBranchRun(
+			{
+				branchRuns: (current.branchRuns ?? []).filter(
+					(run) => !(run.module === moduleName && run.sequence === sequence && run.status === "running"),
+				),
+			},
+			record,
+		);
+		if (direct) {
+			current.moduleRuns = [
+				...(current.moduleRuns ?? []),
 				{
-					branchRuns: (current.branchRuns ?? []).filter(
-						(run) => !(run.module === moduleName && run.sequence === sequence && run.status === "running"),
-					),
-				},
-				record,
-			);
-			if (direct) {
-				current.moduleRuns = [
-					...(current.moduleRuns ?? []),
-					{
-						name: moduleName,
-						iteration,
-						checkpointPath,
-						at: record.at,
-						sequence,
-						exitCode: payload.exitCode,
-						status: "ok",
-						timings,
-						viaBranchApply: branchPath,
-						ownedObjects: payload.ownedObjects,
-						ownedMaterials: payload.ownedMaterials,
-						stateDigest: payload.stateDigest ?? undefined,
-					},
-				];
-			}
-			if (renderOutputPath) {
-				current.renderOutputs.push({
-					path: renderOutputPath,
-					view: viewLabel,
+					name: moduleName,
 					iteration,
-					createdAt: renderSkipped && previousRenderRun?.appliedAt ? previousRenderRun.appliedAt : nowIso(),
-					module: moduleName,
-					reusedFrom: renderSkipped ? previousRenderRun?.iteration : undefined,
-					resolvedEngine: renderSkipped ? previousRenderRun?.resolvedEngine : payload.render?.resolvedEngine,
-				});
-			}
-		},
-		{ signal: options.signal },
-	);
+					checkpointPath,
+					at: record.at,
+					sequence,
+					exitCode: payload.exitCode,
+					status: "ok",
+					timings,
+					viaBranchApply: branchPath,
+					ownedObjects: payload.ownedObjects,
+					ownedMaterials: payload.ownedMaterials,
+					stateDigest: payload.stateDigest ?? undefined,
+				},
+			];
+		}
+		if (renderOutputPath) {
+			current.renderOutputs.push({
+				path: renderOutputPath,
+				view: viewLabel,
+				iteration,
+				createdAt: renderSkipped && previousRenderRun?.appliedAt ? previousRenderRun.appliedAt : nowIso(),
+				module: moduleName,
+				reusedFrom: renderSkipped ? previousRenderRun?.iteration : undefined,
+				resolvedEngine: renderSkipped ? previousRenderRun?.resolvedEngine : payload.render?.resolvedEngine,
+			});
+		}
+	});
 
 	if (!payload.blocked) {
 		await recordBuildStage(
@@ -1556,7 +1584,7 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 		preflight: payload.preflight ?? undefined,
 		blocked: payload.blocked === true,
 		preflightOverridden: payload.preflightOverridden === true,
-		reviewSheet: payload.reviewSheet ?? undefined,
+		reviewSheet: reviewSheet ?? undefined,
 		reviewPacket: payload.reviewPacket ?? undefined,
 		referenceCompleteness,
 		resolvedCameraName: payload.render?.cameraName ?? requestedCameraName ?? payload.cameras[0]?.cameraName,
@@ -1567,8 +1595,10 @@ export async function blenderBranchRun(options: BranchRunOptions): Promise<Branc
 	} catch (error) {
 		await removeRunningBranchRun(manifest.manifestPath, moduleName, sequence).catch(() => undefined);
 		if (direct && !payload) {
-			await rm(checkpointPath, { force: true }).catch(() => undefined);
-			await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+			if (!keepCheckpointOnError) {
+				await rm(checkpointPath, { force: true }).catch(() => undefined);
+			}
+			await releaseIterationOnce();
 		}
 		throw error;
 	} finally {
@@ -1625,20 +1655,29 @@ async function removeRunningBranchRun(manifestPath: string, module: string, sequ
  * reason applySuccessfulRun is a standalone function in module.ts.
  */
 export function computeBranchConflicts(pending: BlenderBranchRunRecord[]): Map<string, string[]> {
-	const byDatablock = new Map<string, string[]>();
+	// Namespace by datablock kind internally so an object "Glass" and a material
+	// "Glass" do not falsely collide, while preserving bare datablock names as
+	// the reported conflict keys for callers.
+	const byKey = new Map<string, { name: string; owners: string[] }>();
+	const add = (kind: string, name: string, moduleName: string) => {
+		const key = `${kind}:${name}`;
+		const entry = byKey.get(key) ?? { name, owners: [] };
+		if (!entry.owners.includes(moduleName)) entry.owners.push(moduleName);
+		byKey.set(key, entry);
+	};
 	for (const record of pending) {
-		for (const name of recordOwnedDatablocks(record)) {
-			const owners = byDatablock.get(name) ?? [];
-			if (!owners.includes(record.module)) {
-				owners.push(record.module);
-			}
-			byDatablock.set(name, owners);
-		}
+		for (const name of [...record.applyObjects, ...record.removedObjects]) add("object", name, record.module);
+		for (const name of record.touchedMaterials) add("material", name, record.module);
+		for (const name of record.applyImages ?? []) add("image", name, record.module);
 	}
 	const conflicts = new Map<string, string[]>();
-	for (const [name, modules] of byDatablock) {
-		if (modules.length > 1) {
-			conflicts.set(name, modules);
+	for (const { name, owners } of byKey.values()) {
+		if (owners.length > 1) {
+			const existing = conflicts.get(name) ?? [];
+			for (const owner of owners) {
+				if (!existing.includes(owner)) existing.push(owner);
+			}
+			conflicts.set(name, existing);
 		}
 	}
 	return conflicts;
@@ -1647,7 +1686,12 @@ export function computeBranchConflicts(pending: BlenderBranchRunRecord[]): Map<s
 /** Every datablock name a branch run would bring into or remove from model.blend. */
 export function recordOwnedDatablocks(record: BlenderBranchRunRecord): string[] {
 	return [
-		...new Set([...record.applyObjects, ...record.touchedMaterials, ...record.removedObjects]),
+		...new Set([
+			...record.applyObjects,
+			...record.touchedMaterials,
+			...(record.applyImages ?? []),
+			...record.removedObjects,
+		]),
 	];
 }
 
@@ -1747,18 +1791,22 @@ def probe(branch):
     return missing
 
 
+import re
+
+
 def apply_branch(branch):
     apply_objects = branch["applyObjects"]
     apply_materials = branch["applyMaterials"]
+    remove_materials = branch.get("removeMaterials") or []
     apply_images = branch.get("applyImages") or []
     remove_objects = branch["removeObjects"]
 
     # Materials first: an object removed below may be the last user of a material
     # we are about to replace, and a material with users cannot be overwritten.
-    for name in apply_materials:
+    for name in list(apply_materials) + list(remove_materials):
         existing = bpy.data.materials.get(name)
-        if existing is not None and existing.users == 0:
-            bpy.data.materials.remove(existing)
+        if existing is not None and (existing.users == 0 or name in remove_materials):
+            bpy.data.materials.remove(existing, do_unlink=True)
     for name in apply_images:
         existing = bpy.data.images.get(name)
         if existing is not None and existing.users == 0:
@@ -1787,15 +1835,19 @@ def apply_branch(branch):
         data_to.objects = [data_from.objects[object_index[n]] for n in apply_objects]
         data_to.materials = [data_from.materials[material_index[m]] for m in apply_materials]
         data_to.images = [data_from.images[image_index[n]] for n in apply_images]
-    # An appended datablock whose name is still taken gets a .001 suffix and is
-    # dropped by the save below, leaving the old pixels in model.blend while the
-    # apply reports success. Point the existing users at the appended copy, then
-    # take the original name back.
+    # Reconcile ONLY actual collisions (name already in before_names) against
+    # Blender's numeric .\d{3} suffix, skipping any name explicitly appended.
     def reconcile(collection, names, before_names):
+        name_set = set(names)
         for name in names:
+            if name not in before_names:
+                continue
+            pattern = re.compile(re.escape(name) + r"\.\d{3}")
             old = collection.get(name)
             for candidate in collection:
-                if candidate.name in before_names or not candidate.name.startswith(name + "."):
+                if candidate.name in before_names or candidate.name in name_set:
+                    continue
+                if not pattern.fullmatch(candidate.name):
                     continue
                 if old is not None and old != candidate:
                     old.user_remap(candidate)
@@ -1936,47 +1988,40 @@ const APPLY_LOCK_POLL_MS = 50;
  * because the caller went away is the one outcome worse than waiting, and the
  * lock's stale window already handles the case where a holder dies outright.
  */
-async function acquireApplyLock(manifestPath: string, _options?: { signal?: AbortSignal }): Promise<() => Promise<void>> {
+export async function acquireApplyLock(manifestPath: string, options?: { signal?: AbortSignal }): Promise<() => Promise<void>> {
 	const lockPath = join(dirname(manifestPath), APPLY_LOCK_FILE);
 	const deadline = Date.now() + APPLY_LOCK_STALE_MS;
 	while (true) {
-		try {
-			const handle = await open(lockPath, "wx");
-			await handle.writeFile(JSON.stringify({ pid: process.pid, acquiredAt: nowIso() }), "utf-8");
-			await handle.close();
+		const payload = JSON.stringify({ pid: process.pid, token: randomUUID(), acquiredAt: nowIso() });
+		const acquired = await publishLockAtomically(lockPath, payload);
+		if (acquired) {
 			return async () => {
-				await rm(lockPath, { force: true }).catch(() => undefined);
+				await reclaimLockIfUnchanged(lockPath, payload);
 			};
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-			// A dead holder is reclaimed at any age. A live one never is, however
-			// long it has been running: this lock is held across the merge itself.
-			let reclaimable = false;
-			let observed = "";
-			try {
-				const stats = await stat(lockPath);
-				observed = await readFile(lockPath, "utf-8");
-				const holderPid = parseLockHolderPid(observed);
-				reclaimable =
-					holderPid === null ? Date.now() - stats.mtimeMs > APPLY_LOCK_STALE_MS : !pidIsRunning(holderPid);
-			} catch {
-				continue;
-			}
-			if (reclaimable) {
-				// Conditional on the lock still being the judged one. A reclaim
-				// that unlinks by path can delete a lock a third waiter created
-				// after the holder released, and two applies against one
-				// model.blend is precisely what this lock exists to stop.
-				await reclaimLockIfUnchanged(lockPath, observed);
-				continue;
-			}
-			if (Date.now() >= deadline) {
-				throw new Error(
-					`Timed out waiting for the branch apply lock (${lockPath}). Another apply is holding model.blend, or a holder died mid-apply. If no Blender work is running, delete that file and retry.`,
-				);
-			}
-			await delay(APPLY_LOCK_POLL_MS);
 		}
+		// A dead holder is reclaimed at any age. A live one never is, however
+		// long it has been running: this lock is held across the merge itself.
+		let reclaimable = false;
+		let observed = "";
+		try {
+			const stats = await stat(lockPath);
+			observed = await readFile(lockPath, "utf-8");
+			const holderPid = parseLockHolderPid(observed);
+			reclaimable =
+				holderPid === null ? Date.now() - stats.mtimeMs > APPLY_LOCK_STALE_MS : !pidIsRunning(holderPid);
+		} catch {
+			continue;
+		}
+		if (reclaimable) {
+			await reclaimLockIfUnchanged(lockPath, observed);
+			continue;
+		}
+		if (Date.now() >= deadline) {
+			throw new Error(
+				`Timed out waiting for the branch apply lock (${lockPath}). Another apply is holding model.blend, or a holder died mid-apply. If no Blender work is running, delete that file and retry.`,
+			);
+		}
+		await delay(APPLY_LOCK_POLL_MS, options?.signal);
 	}
 }
 
@@ -2019,101 +2064,77 @@ function duplicateTwinCopies(record: BlenderBranchRunRecord): string[] {
  */
 export async function blenderBranchApply(options: BranchApplyOptions): Promise<BranchApplyResult> {
 	let applyTimings: RunTimings | undefined;
-	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
-
-	const staged = options.modules
-		.map((raw) => {
-			const name = normalizeModuleName(raw);
-			const record = latestStagedBranch(manifest, name);
-			if (!record) {
-				throw new Error(
-					`No staged branch run for module "${name}". A module is applyable only after a branch run has staged it. Re-run the module to stage a fresh branch.`,
-				);
-			}
-			return record;
-		})
-		.sort((a, b) => a.sequence - b.sequence);
-
-	// The conflict set spans EVERY staged branch, including the other modules in
-	// THIS call. Excluding the ones named here is the mistake that made two
-	// contested modules apply cleanly when they were passed together, while the
-	// very same pair was correctly refused when applied one call at a time -- the
-	// rule would have depended on how the caller happened to batch the apply.
-	// A caller that wants a contested pair applied must resolve it first (re-run
-	// one module so only one of them is staged).
-	//
-	// A module applied in an EARLIER call is no longer staged, so a later module
-	// that contests it does not conflict: that earlier apply is the serialized
-	// winner the rule leaves holding model.blend, and this is the one case where
-	// last-writer behaviour is not auto-merging, because the earlier apply is
-	// already on disk and this decision cannot undo it.
-	const allStaged = contestableStagedRuns(manifest);
-
-	const blocked: BlenderBranchRunRecord[] = [];
+	const initialManifest = await loadWorkspaceManifest(options.cwd, options.workspace);
+	const releaseApplyLock = await acquireApplyLock(initialManifest.manifestPath, { signal: options.signal });
+	let manifest: BlenderWorkspaceManifest;
 	const applied: BranchApplyResult["applied"] = [];
 	const skipped: BranchApplyResult["skipped"] = [];
 	const missing: string[] = [];
-	const contested: Array<{ record: BlenderBranchRunRecord; conflicts: BranchConflict[] }> = [];
-	const unchanged: BlenderBranchRunRecord[] = [];
-	const absent: BlenderBranchRunRecord[] = [];
-	const eligible: BlenderBranchRunRecord[] = [];
-
-	// Pre-flight the whole batch BEFORE a Blender process starts: a conflict or
-	// a vanished branch is a reason not to open model.blend at all, and finding
-	// it after the save would report work that did land as if it had not.
-	for (const record of staged) {
-		if (record.preflight?.blocking && !options.forcePreflight) {
-			blocked.push(record);
-			skipped.push({
-				module: record.module,
-				conflicts: [],
-				reason: `preflight blocked: ${record.preflight.blockers.join("; ")} (pass forcePreflight to override)`,
-			});
-			continue;
-		}
-		// A duplicate the profile only warns about is refused HERE rather than at
-		// run time: the run's render and its warning stay available to the manager,
-		// and the branch stays staged, so an explicit override still lands it.
-		const twins = duplicateTwinCopies(record);
-		if (twins.length > 0 && options.forcePreflight !== true) {
-			skipped.push({
-				module: record.module,
-				conflicts: [],
-				reason: `duplicate objects would be applied: ${twins.join(", ")}; the script re-created an object it already had, so reuse or remove it, or pass forcePreflight to override`,
-			});
-			continue;
-		}
-		const conflicts = findRecordConflicts(record, allStaged.filter((run) => run !== record));
-		if (conflicts.length > 0) {
-			contested.push({ record, conflicts });
-			skipped.push({ module: record.module, conflicts });
-			continue;
-		}
-		// The script ran and the fingerprint says the branch has the same content
-		// it copied. Applying it would write a "new" generation that is byte-for-byte
-		// the old one, and spend a save on it. It is not staged any more either, so
-		// it cannot contest the next run.
-		if (record.changed === false) {
-			unchanged.push(record);
-			skipped.push({ module: record.module, conflicts: [], reason: "unchanged" });
-			continue;
-		}
-		if (!(await fileExists(record.branchPath))) {
-			absent.push(record);
-			missing.push(record.module);
-			continue;
-		}
-		eligible.push(record);
-	}
-
+	let eligible: BlenderBranchRunRecord[] = [];
 	let outcomes: BranchApplyOutcome[] = [];
-	if (eligible.length > 0) {
-		// ONE lock, ONE process, ONE save for the whole batch. The lock used to be
-		// per record, which let a second apply interleave between two records of
-		// this one and observe a fan-out that was only half merged.
-		const release = await acquireApplyLock(manifest.manifestPath, { signal: options.signal });
-		const applySpawnAt = Date.now();
-		try {
+	try {
+		manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
+		const requestedModules = [...new Set(options.modules.map((raw) => normalizeModuleName(raw)))];
+		const staged = requestedModules
+			.map((name) => {
+				const record = latestStagedBranch(manifest, name);
+				if (!record) {
+					throw new Error(
+						`No staged branch run for module "${name}". A module is applyable only after a branch run has staged it. Re-run the module to stage a fresh branch.`,
+					);
+				}
+				return record;
+			})
+			.sort((a, b) => (a.sequence ?? a.iteration) - (b.sequence ?? b.iteration));
+
+		const allStaged = contestableStagedRuns(manifest);
+
+		const blocked: BlenderBranchRunRecord[] = [];
+		const contested: Array<{ record: BlenderBranchRunRecord; conflicts: BranchConflict[] }> = [];
+		const unchanged: BlenderBranchRunRecord[] = [];
+		const absent: BlenderBranchRunRecord[] = [];
+		eligible = [];
+
+		for (const record of staged) {
+			if (record.preflight?.blocking && !options.forcePreflight) {
+				blocked.push(record);
+				skipped.push({
+					module: record.module,
+					conflicts: [],
+					reason: `preflight blocked: ${record.preflight.blockers.join("; ")} (pass forcePreflight to override)`,
+				});
+				continue;
+			}
+			const twins = duplicateTwinCopies(record);
+			if (twins.length > 0 && options.forcePreflight !== true) {
+				skipped.push({
+					module: record.module,
+					conflicts: [],
+					reason: `duplicate objects would be applied: ${twins.join(", ")}; the script re-created an object it already had, so reuse or remove it, or pass forcePreflight to override`,
+				});
+				continue;
+			}
+			const conflicts = findRecordConflicts(record, allStaged.filter((run) => run !== record));
+			if (conflicts.length > 0) {
+				contested.push({ record, conflicts });
+				skipped.push({ module: record.module, conflicts });
+				continue;
+			}
+			if (record.changed === false) {
+				unchanged.push(record);
+				skipped.push({ module: record.module, conflicts: [], reason: "unchanged" });
+				continue;
+			}
+			if (!(await fileExists(record.branchPath))) {
+				absent.push(record);
+				missing.push(record.module);
+				continue;
+			}
+			eligible.push(record);
+		}
+
+		if (eligible.length > 0) {
+			const applySpawnAt = Date.now();
 			const payload = await runBlenderJson<BranchApplyPayload>({
 				cwd: options.cwd,
 				blendPath: manifest.blendPath,
@@ -2124,7 +2145,8 @@ export async function blenderBranchApply(options: BranchApplyOptions): Promise<B
 						module: record.module,
 						branchPath: record.branchPath,
 						applyObjects: record.applyObjects,
-						applyMaterials: record.touchedMaterials,
+						applyMaterials: record.applyMaterials ?? record.touchedMaterials,
+						removeMaterials: record.removedMaterials ?? [],
 						applyImages: record.applyImages ?? [],
 						removeObjects: record.removedObjects,
 					})),
@@ -2138,112 +2160,101 @@ export async function blenderBranchApply(options: BranchApplyOptions): Promise<B
 				...measuredApply,
 				launchMs: Math.max(0, processStartedAt - applySpawnAt),
 			};
-		} finally {
-			await release();
 		}
-	}
 
-	const outcomeByModule = new Map<string, BranchApplyOutcome>();
-	outcomes.forEach((outcome) => {
-		outcomeByModule.set(outcome.module, outcome);
-	});
-	const outcomeFor = (record: BlenderBranchRunRecord) =>
-		outcomeByModule.get(record.module) ?? outcomeBySequenceFallback(record, outcomes);
-
-	// Records whose branch the process could not read are identified by module;
-	// index is only a fallback for a payload that lost its module name.
-	function outcomeBySequenceFallback(record: BlenderBranchRunRecord, all: BranchApplyOutcome[]) {
-		const index = eligible.findIndex((entry) => entry.sequence === record.sequence);
-		return index >= 0 ? all[index] : undefined;
-	}
-
-	// A branch the process skipped because its blend disagreed with its record is
-	// reported with the datablocks that were missing; it did not touch model.blend.
-	const short = eligible.flatMap((record) => {
-		const outcome = outcomeFor(record);
-		return outcome && !outcome.applied ? [{ record, outcome }] : [];
-	});
-	for (const { record, outcome } of short) {
-		skipped.push({
-			module: record.module,
-			conflicts: outcome.missing.map((name) => ({
-				objectName: name,
-				modules: ["missing from its branch"],
-			})),
+		const outcomeByModule = new Map<string, BranchApplyOutcome>();
+		outcomes.forEach((outcome) => {
+			outcomeByModule.set(outcome.module, outcome);
 		});
-	}
+		const outcomeFor = (record: BlenderBranchRunRecord) =>
+			outcomeByModule.get(record.module) ?? outcomeBySequenceFallback(record, outcomes);
 
-	await updateManifest(manifest.manifestPath, (current) => {
-		const mark = (sequence: number, status: BlenderBranchRunRecord["status"], conflicts?: BranchConflict[]): BlenderBranchRunRecord | undefined => {
-			const target = current.branchRuns?.find((run) => run.sequence === sequence);
-			if (target) {
-				target.status = status;
-				if (conflicts) target.conflicts = conflicts;
-			}
-			return target;
-		};
-
-		for (const record of unchanged) mark(record.sequence, "unchanged");
-		for (const record of blocked) mark(record.sequence, "blocked");
-		for (const { record, conflicts } of contested) mark(record.sequence, "conflict", conflicts);
-		for (const record of absent) {
-			mark(record.sequence, "failed", [
-				{ objectName: record.branchPath, modules: ["the branch blend is missing from disk"] },
-			]);
-		}
-		for (const { record, outcome } of short) {
-			mark(record.sequence, "conflict", outcome.missing.map((name) => ({
-				objectName: name,
-				modules: ["missing from its branch"],
-			})));
+		function outcomeBySequenceFallback(record: BlenderBranchRunRecord, all: BranchApplyOutcome[]) {
+			const index = eligible.findIndex((entry) => entry.sequence === record.sequence);
+			return index >= 0 ? all[index] : undefined;
 		}
 
-		const batchAt = nowIso();
-		for (const record of eligible) {
+		const short = eligible.flatMap((record) => {
 			const outcome = outcomeFor(record);
-			if (!outcome?.applied) continue;
-			mark(record.sequence, "applied");
-			const target = current.branchRuns?.find((run) => run.sequence === record.sequence);
-			if (target) {
-				target.appliedAt = batchAt;
-				if (record.preflight?.blocking && options.forcePreflight === true) target.preflightOverridden = true;
-				// A warned duplicate is not a blocking override, so without this the
-				// twin would land and the record would read as a clean apply: nothing
-				// would say a second object was merged on purpose. Only the override
-				// gets here, because the refused path skipped the record above.
-				const forcedTwins = duplicateTwinCopies(record);
-				if (forcedTwins.length > 0 && options.forcePreflight === true) target.forcedDuplicates = forcedTwins;
-			}
-			applied.push({
+			return outcome && !outcome.applied ? [{ record, outcome }] : [];
+		});
+		for (const { record, outcome } of short) {
+			skipped.push({
 				module: record.module,
-				iteration: record.iteration,
-				appended: outcome.appended,
-				removed: outcome.removedExisting,
-				cameras: record.cameras ?? [],
+				conflicts: outcome.missing.map((name) => ({
+					objectName: name,
+					modules: ["missing from its branch"],
+				})),
 			});
-			// An apply is a module run as far as revert is concerned: it changed
-			// model.blend, so it needs a run record with a checkpoint the revert
-			// can restore. Recorded HERE rather than at run time, because the
-			// checkpoint is the state the run replaced, taken when the branch was
-			// copied — an apply may land later, or a sibling may land first, so it
-			// can predate this apply.
-			const moduleRuns = (current.moduleRuns ?? []) as BlenderModuleRunRecord[];
-			current.moduleRuns = [
-				...moduleRuns,
-				{
-					name: record.module,
-					iteration: record.iteration,
-					checkpointPath: record.checkpointPath,
-					at: batchAt,
-					sequence: record.sequence,
-					exitCode: 0,
-					status: "ok",
-					viaBranchApply: record.branchPath,
-					timings: applyTimings,
-				},
-			];
 		}
-	}, { signal: options.signal });
+
+		await updateManifest(manifest.manifestPath, (current) => {
+			const mark = (sequence: number, status: BlenderBranchRunRecord["status"], conflicts?: BranchConflict[]): BlenderBranchRunRecord | undefined => {
+				const target = current.branchRuns?.find((run) => run.sequence === sequence);
+				if (target) {
+					target.status = status;
+					if (conflicts) target.conflicts = conflicts;
+				}
+				return target;
+			};
+
+			for (const record of unchanged) mark(record.sequence, "unchanged");
+			for (const record of blocked) mark(record.sequence, "blocked");
+			for (const { record, conflicts } of contested) mark(record.sequence, "conflict", conflicts);
+			for (const record of absent) {
+				mark(record.sequence, "failed", [
+					{ objectName: record.branchPath, modules: ["the branch blend is missing from disk"] },
+				]);
+			}
+			for (const { record, outcome } of short) {
+				mark(record.sequence, "conflict", outcome.missing.map((name) => ({
+					objectName: name,
+					modules: ["missing from its branch"],
+				})));
+			}
+
+			const batchAt = nowIso();
+			for (const record of eligible) {
+				const outcome = outcomeFor(record);
+				if (!outcome?.applied) continue;
+				mark(record.sequence, "applied");
+				const target = current.branchRuns?.find((run) => run.sequence === record.sequence);
+				if (target) {
+					target.appliedAt = batchAt;
+					if (record.preflight?.blocking && options.forcePreflight === true) target.preflightOverridden = true;
+					const forcedTwins = duplicateTwinCopies(record);
+					if (forcedTwins.length > 0 && options.forcePreflight === true) target.forcedDuplicates = forcedTwins;
+				}
+				applied.push({
+					module: record.module,
+					iteration: record.iteration,
+					appended: outcome.appended,
+					removed: outcome.removedExisting,
+					cameras: record.cameras ?? [],
+				});
+				const moduleRuns = (current.moduleRuns ?? []) as BlenderModuleRunRecord[];
+				current.moduleRuns = [
+					...moduleRuns,
+					{
+						name: record.module,
+						iteration: record.iteration,
+						checkpointPath: record.checkpointPath,
+						at: batchAt,
+						sequence: record.sequence,
+						exitCode: 0,
+						status: "ok",
+						viaBranchApply: record.branchPath,
+						ownedObjects: record.ownedObjects,
+						ownedMaterials: record.ownedMaterials,
+						stateDigest: record.stateDigest,
+						timings: applyTimings,
+					},
+				];
+			}
+		});
+	} finally {
+		await releaseApplyLock();
+	}
 
 
 	// The live session is reloaded only when one is actually up. A headless-only
@@ -2288,15 +2299,18 @@ export function contestableStagedRuns(
 		// A failed or conflicted attempt proved nothing about the module's state,
 		// so it does not supersede a branch that is still waiting to be applied.
 		if (run.status !== "staged" && run.status !== "blocked" && run.status !== "applied" && run.status !== "unchanged") continue;
-		newest.set(run.module, Math.max(newest.get(run.module) ?? 0, run.sequence));
+		const seq = run.sequence ?? run.iteration;
+		newest.set(run.module, Math.max(newest.get(run.module) ?? 0, seq));
 	}
 	for (const run of manifest.moduleRuns ?? []) {
 		if (run.status !== "ok") continue;
-		newest.set(run.name, Math.max(newest.get(run.name) ?? 0, run.sequence));
+		const seq = run.sequence ?? run.iteration;
+		newest.set(run.name, Math.max(newest.get(run.name) ?? 0, seq));
 	}
-	return (manifest.branchRuns ?? []).filter(
-		(run) => (run.status === "staged" || run.status === "blocked") && run.sequence >= (newest.get(run.module) ?? run.sequence),
-	);
+	return (manifest.branchRuns ?? []).filter((run) => {
+		const seq = run.sequence ?? run.iteration;
+		return (run.status === "staged" || run.status === "blocked") && seq >= (newest.get(run.module) ?? seq);
+	});
 }
 
 /** Append a finished run and apply the per-module retention window. */
@@ -2350,8 +2364,15 @@ export function pruneBranchRunHistory(
 	}
 	const kept: BlenderBranchRunRecord[] = [];
 	for (const list of byModule.values()) {
-		list.sort((a, b) => b.sequence - a.sequence);
-		kept.push(...list.slice(0, window));
+		list.sort((a, b) => (b.sequence ?? b.iteration) - (a.sequence ?? a.iteration));
+		const selected = new Set<BlenderBranchRunRecord>(list.slice(0, window));
+		for (const run of list.filter((r) => r.status === "applied").slice(0, 2)) {
+			selected.add(run);
+		}
+		for (const run of list) {
+			if (run.status === "running") selected.add(run);
+		}
+		kept.push(...list.filter((run) => selected.has(run)));
 	}
 	return kept;
 }

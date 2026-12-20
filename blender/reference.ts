@@ -1,5 +1,6 @@
-import { copyFile, mkdir, open, rm, stat } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { constants } from "node:fs";
+import { copyFile, mkdir, open, realpath, rm, stat } from "node:fs/promises";
+import { basename, extname, isAbsolute, join, relative, resolve } from "node:path";
 import type {
 	AddReferenceOptions,
 	AddReferenceResult,
@@ -166,11 +167,32 @@ export async function blenderAddReference(options: AddReferenceOptions): Promise
 	let downloaded: string | undefined;
 	let sourcePath: string;
 	try {
-		sourcePath = options.url
-			? (downloaded = await downloadReferenceImage(options.url, referencesDir, { signal: options.signal }))
-			: isAbsolute(options.path as string)
-				? (options.path as string)
+		if (options.url) {
+			sourcePath = downloaded = await downloadReferenceImage(options.url, referencesDir, { signal: options.signal });
+		} else {
+			const candidate = isAbsolute(options.path as string)
+				? resolve(options.path as string)
 				: resolve(options.cwd, options.path as string);
+			const canonicalSource = await realpath(candidate);
+			const roots = [resolve(options.cwd), resolve(manifest.workspacePath)];
+			const allowed = await Promise.all(
+				roots.map(async (root) => {
+					try {
+						const canonicalRoot = await realpath(root);
+						const rel = relative(canonicalRoot, canonicalSource);
+						return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+					} catch {
+						return false;
+					}
+				}),
+			);
+			if (!allowed.some(Boolean)) {
+				throw new Error(
+					`Reference path "${options.path}" (${canonicalSource}) is outside allowed directories (${roots.join(", ")}).`,
+				);
+			}
+			sourcePath = canonicalSource;
+		}
 	} catch (error) {
 		throw describeFailure("download reference image", options.url ?? String(options.path), error);
 	}
@@ -195,27 +217,32 @@ export async function blenderAddReference(options: AddReferenceOptions): Promise
 
 	const stem = sanitizeReferenceId(options.id ?? basename(sourcePath, extname(sourcePath)));
 
-	// Disambiguate rather than overwrite: re-adding the same id is how a user
-	// swaps in a corrected image, and silently replacing the old bytes would
-	// make a critic's earlier verdict unreproducible.
+	// Disambiguate atomically with COPYFILE_EXCL so concurrent calls cannot
+	// overwrite each other's reference file.
 	let id = stem;
 	let targetPath = join(referencesDir, `${id}${extension}`);
 	let suffix = 2;
 	while (true) {
 		const existing = await readManifest(manifest.workspacePath);
 		const taken = existing?.references?.some((reference) => reference.id === id) ?? false;
-		if (!taken) {
-			break;
+		if (taken) {
+			id = `${stem}-${suffix}`;
+			targetPath = join(referencesDir, `${id}${extension}`);
+			suffix += 1;
+			continue;
 		}
-		id = `${stem}-${suffix}`;
-		targetPath = join(referencesDir, `${id}${extension}`);
-		suffix += 1;
-	}
-
-	try {
-		await copyFile(sourcePath, targetPath);
-	} catch (error) {
-		throw describeFailure("copy reference image into the workspace", sourcePath, error);
+		try {
+			await copyFile(sourcePath, targetPath, constants.COPYFILE_EXCL);
+			break;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+				id = `${stem}-${suffix}`;
+				targetPath = join(referencesDir, `${id}${extension}`);
+				suffix += 1;
+				continue;
+			}
+			throw describeFailure("copy reference image into the workspace", sourcePath, error);
+		}
 	}
 
 	const reference: BlenderReference = {

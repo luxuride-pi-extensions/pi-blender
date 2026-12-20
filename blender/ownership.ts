@@ -29,10 +29,11 @@
  * session look like a locked one.
  */
 
+import { realpathSync } from "node:fs";
 import { readFile, readdir } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { getBlenderBridgeRootDir, getBlenderInstanceId, hasBridgeDirOverride } from "../config.js";
-import { isHeartbeatFresh, isHeartbeatPidAlive, readHeartbeatBlendPath } from "./liveness.js";
+import { isHeartbeatFresh, isHeartbeatPidAlive, pidIsRunning, readHeartbeatBlendPath } from "./liveness.js";
 import type { BlenderWorkspaceManifest, WorkspaceOwner } from "./types.js";
 
 /** What the recorded claim means right now. */
@@ -50,80 +51,90 @@ function toPid(value: unknown): number | null {
 	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : null;
 }
 
-/** Same one-way rule as the reaper and the heartbeat: EPERM means alive. */
-function pidIsRunning(pid: number): boolean {
+const INSTANCE_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+function isValidInstanceId(value: unknown): value is string {
+	return (
+		typeof value === "string" &&
+		value.length > 0 &&
+		value !== "." &&
+		value !== ".." &&
+		INSTANCE_ID_RE.test(value)
+	);
+}
+
+function canonicalBlendPath(filePath: string): string {
+	const abs = resolve(filePath);
 	try {
-		process.kill(pid, 0);
-		return true;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "EPERM";
+		return realpathSync(abs);
+	} catch {
+		return abs;
 	}
+}
+
+async function readOwnerPidsForDir(bridgeDir: string): Promise<number[]> {
+	const pids: number[] = [];
+	const addParsed = (raw: string): void => {
+		try {
+			const parsed: unknown = JSON.parse(raw);
+			if (typeof parsed === "object" && parsed !== null) {
+				const pid = toPid((parsed as { pid?: unknown }).pid);
+				if (pid !== null && !pids.includes(pid)) pids.push(pid);
+			}
+		} catch {
+			// Ignore unreadable records.
+		}
+	};
+	try {
+		const entries = await readdir(join(bridgeDir, "instances"));
+		for (const entry of entries) {
+			if (!entry.endsWith(".json")) continue;
+			try {
+				addParsed(await readFile(join(bridgeDir, "instances", entry), "utf-8"));
+			} catch {
+				// Entry vanished between readdir and readFile.
+			}
+		}
+	} catch {
+		// No instances/ directory yet; fall back to instance.json below.
+	}
+	try {
+		addParsed(await readFile(join(bridgeDir, "instance.json"), "utf-8"));
+	} catch {
+		// No legacy instance.json.
+	}
+	return pids;
 }
 
 /**
  * Classify a workspace's recorded owner.
  *
- * The peer's own instance.json is the authority, not the claim's pid: the claim
- * records who WROTE it, while the bridge dir records who is USING it now. A
- * mismatch means the dir has been recycled and the claim is stale.
+ * A beating UI holding this blend is always live. Otherwise, any running owner
+ * recorded in `instances/*.json` or `instance.json` keeps the workspace owned.
  */
 export async function classifyWorkspaceOwner(manifest: BlenderWorkspaceManifest): Promise<OwnerLiveness> {
 	const owner = manifest.owner;
-	if (!owner || toPid(owner.pid) === null) return "unknown";
+	if (!owner || !isValidInstanceId(owner.instanceId) || toPid(owner.pid) === null) return "unknown";
 	if (owner.instanceId === getBlenderInstanceId()) return "self";
 
-	// A PINNED bridge dir has no per-instance subdirs, so the instance.json
-	// lookup below is not merely unhelpful, it is actively wrong: the root IS
-	// the bridge dir, `join(root, owner.instanceId)` names a directory nothing
-	// ever creates, the read always fails, and every foreign claim therefore
-	// classifies as "dead" and gets taken over silently. That failed OPEN on the
-	// exact hazard this file exists to prevent: with PI_BLENDER_BRIDGE_DIR set,
-	// two pi processes get two Blender UIs on one model.blend and overwrite each
-	// other, and the guard reported no conflict.
-	//
-	// Under an override the claim's own pid is the strongest evidence
-	// available, because there is no separate "who is using this dir now"
-	// record to consult. A claim written by a process that is still running is
-	// a live peer; nothing else is knowable, and refusing on a dead pid would
-	// wedge the workspace behind a crashed session.
 	if (hasBridgeDirOverride()) {
+		const bridgeDir = getBlenderBridgeRootDir();
+		if (isLiveUiHolding(bridgeDir, manifest.blendPath)) return "live";
 		return pidIsRunning(owner.pid) ? "live" : "dead";
 	}
 
 	const bridgeDir = join(getBlenderBridgeRootDir(), owner.instanceId);
-	let recordedPid: number | null = null;
-	try {
-		const parsed: unknown = JSON.parse(await readFile(join(bridgeDir, "instance.json"), "utf-8"));
-		if (typeof parsed === "object" && parsed !== null) {
-			recordedPid = toPid((parsed as { pid?: unknown }).pid);
-		}
-	} catch {
-		// No instance file: either the peer's dir is gone, or it was never ours
-		// to begin with. Both mean nothing is answering on that dir now.
-		recordedPid = null;
-	}
+	// A beating UI holding this exact blend is always live, even if the owning
+	// pi exited or a subagent overwrote instance.json.
+	if (isLiveUiHolding(bridgeDir, manifest.blendPath)) return "live";
 
-	if (recordedPid === null) return "dead";
-	// The dir belongs to a different process than the one that wrote the claim.
-	if (recordedPid !== owner.pid) return "dead";
+	const recordedPids = await readOwnerPidsForDir(bridgeDir);
+	if (recordedPids.length === 0) return "dead";
 
-	// The owner pi is GONE but its Blender may still be running and still
-	// holding this exact blend open. That is the case a claim file alone
-	// cannot see, and it is the dangerous one: taking over here would open a
-	// SECOND UI on a model.blend the first one is still writing. So before
-	// declaring the claim dead, ask the dir itself whether a beating UI is
-	// sitting on our blend. This is the same evidence findLiveOwnersOfBlend
-	// reads, applied to the enforcement path rather than only to the snapshot.
-	if (!pidIsRunning(recordedPid)) {
-		return isLiveUiHolding(bridgeDir, manifest.blendPath) ? "live" : "dead";
-	}
-
-	// The peer's pi is alive. Its UI may still be booting, so a missing
-	// heartbeat is NOT grounds for a takeover — that is the same reasoning as
-	// the reaper's "owner pi still running, bridge not started yet". Only a
-	// heartbeat whose pid is confirmed dead contradicts a live owner.
-	if (isHeartbeatFresh(bridgeDir) && !isHeartbeatPidAlive(bridgeDir)) return "dead";
-	return "live";
+	// If any recorded owner process for this session tree is running, treat the
+	// workspace as owned (even if its UI hasn't started or temporarily crashed).
+	if (recordedPids.some((pid) => pidIsRunning(pid))) return "live";
+	return "dead";
 }
 
 /**
@@ -135,7 +146,9 @@ export async function classifyWorkspaceOwner(manifest: BlenderWorkspaceManifest)
  */
 function isLiveUiHolding(bridgeDir: string, blendPath: string): boolean {
 	if (!isHeartbeatFresh(bridgeDir) || !isHeartbeatPidAlive(bridgeDir)) return false;
-	return readHeartbeatBlendPath(bridgeDir) === blendPath;
+	const liveBlendPath = readHeartbeatBlendPath(bridgeDir);
+	if (!liveBlendPath) return false;
+	return canonicalBlendPath(liveBlendPath) === canonicalBlendPath(blendPath);
 }
 
 /** Details for the refusal message, or null when there is no live peer. */
@@ -197,7 +210,8 @@ export async function findLiveOwnersOfBlend(blendPath: string): Promise<LiveOwne
 		const bridgeDir = join(root, entry);
 		// A beating heartbeat with a confirmed dead pid is a crash, not a peer.
 		if (!isHeartbeatFresh(bridgeDir) || !isHeartbeatPidAlive(bridgeDir)) continue;
-		if (readHeartbeatBlendPath(bridgeDir) !== blendPath) continue;
+		const liveBlend = readHeartbeatBlendPath(bridgeDir);
+		if (!liveBlend || canonicalBlendPath(liveBlend) !== canonicalBlendPath(blendPath)) continue;
 
 		let pid = 0;
 		try {

@@ -25,7 +25,7 @@
  * deliberately forgiving — every failure is swallowed and the sweep continues.
  */
 
-import { readdir, readFile, rm, stat } from "node:fs/promises";
+import { lstat, readdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
 	getBlenderBridgeDir,
@@ -103,8 +103,8 @@ export async function reapOrphanedBridgeDirs(): Promise<ReapResult> {
 
 		// Ignore files: some editors or a crash may leave stray entries, and
 		// `rm -rf` on a file we do not understand is not a safe default.
-		const info = await stat(dir).catch(() => null);
-		if (!info?.isDirectory()) continue;
+		const info = await lstat(dir).catch(() => null);
+		if (!info?.isDirectory() || info.isSymbolicLink()) continue;
 
 		const verdict = await classifyBridgeDir(dir);
 		if (verdict === "adopt") {
@@ -171,8 +171,8 @@ export async function reapOrphanedBridgeDirs(): Promise<ReapResult> {
  * instead of this function.
  */
 export async function classifyBridgeDir(dir: string): Promise<"adopt" | "remove" | string> {
-	if (isHeartbeatFresh(dir)) {
-		return isHeartbeatPidAlive(dir) ? "adopt" : "remove";
+	if (isHeartbeatFresh(dir) && isHeartbeatPidAlive(dir)) {
+		return "adopt";
 	}
 
 	const owners = await readOwnerRecords(dir);
@@ -265,7 +265,11 @@ async function looksLikeAbandonedBridgeDir(dir: string): Promise<boolean> {
 		return false;
 	}
 	if (!heartbeat.isFile()) return false;
-	if (Date.now() - heartbeat.mtimeMs < UNOWNED_DIR_STALE_MS) return false;
+	// Bypass the cold-start budget only when a fresh heartbeat positively names a
+	// dead pid (crash just before expiry); a stale heartbeat inside the budget
+	// may just be a slow UI and must wait out UNOWNED_DIR_STALE_MS.
+	const confirmedDeadFresh = isHeartbeatFresh(dir) && !isHeartbeatPidAlive(dir);
+	if (Date.now() - heartbeat.mtimeMs < UNOWNED_DIR_STALE_MS && !confirmedDeadFresh) return false;
 
 	// A claim is checked by EXISTENCE first and by pid second, because the
 	// create-then-write window means a claim that exists but cannot be read is
@@ -305,10 +309,18 @@ const BLANK_STEM_PATTERN = /^([A-Za-z0-9._-]{1,64})\.blend1?$/;
  * decides, using the same liveness evidence the reaper already trusts.
  */
 async function isBlankBlendAbandoned(stem: string, ageMs: number): Promise<boolean> {
+	if (stem === "." || stem === "..") return false;
 	if (ageMs < UNOWNED_DIR_STALE_MS) return false;
 	if (stem === getBlenderInstanceId()) return false;
 	if (hasBridgeDirOverride()) return false;
-	return (await classifyBridgeDir(join(getBlenderBridgeRootDir(), stem))) === "remove";
+	const bridgeDir = join(getBlenderBridgeRootDir(), stem);
+	try {
+		await lstat(bridgeDir);
+	} catch {
+		// Absence of the owning bridge dir is not proof of abandonment.
+		return false;
+	}
+	return (await classifyBridgeDir(bridgeDir)) === "remove";
 }
 
 /**
@@ -337,15 +349,15 @@ export async function reapStaleBlankBlends(): Promise<ReapResult> {
 	}
 	for (const entry of entries) {
 		const stem = BLANK_STEM_PATTERN.exec(entry)?.[1];
-		if (stem === undefined) continue;
+		if (stem === undefined || stem === "." || stem === "..") continue;
 		const file = join(dir, entry);
-		let info: Awaited<ReturnType<typeof stat>>;
+		let info: Awaited<ReturnType<typeof lstat>>;
 		try {
-			info = await stat(file);
+			info = await lstat(file);
 		} catch {
 			continue;
 		}
-		if (!info.isFile()) continue;
+		if (!info.isFile() || info.isSymbolicLink()) continue;
 		if (await isBlankBlendAbandoned(stem, Date.now() - info.mtimeMs)) {
 			try {
 				await rm(file, { force: true });

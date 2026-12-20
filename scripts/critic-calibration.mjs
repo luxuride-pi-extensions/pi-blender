@@ -25,7 +25,7 @@
  * a model client it does not have.
  */
 
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -255,13 +255,18 @@ async function loadMeasurers() {
  */
 export async function reportFromProxy(manifest, options = {}) {
 	const modules = options.modules ?? (await loadMeasurers());
+	const ownsWorkspace = !options.workspace;
 	const workspace = options.workspace ?? scratchWorkspace();
 	const directory = options.directory ?? dirname(resolve(options.manifestPath ?? "manifest.json"));
-	const reviews = await reviewManifest(
-		manifest,
-		(file) => probeFixtureImage(isAbsolute(file) ? file : join(directory, file), { ...modules, workspace }),
-	);
-	return { ...manifest, reviews };
+	try {
+		const reviews = await reviewManifest(
+			manifest,
+			(file) => probeFixtureImage(isAbsolute(file) ? file : join(directory, file), { ...modules, workspace }),
+		);
+		return { ...manifest, reviews };
+	} finally {
+		if (ownsWorkspace) rmSync(workspace, { recursive: true, force: true });
+	}
 }
 
 /** Merge recorded live verdicts from `--reviews` with a manifest's labels. */

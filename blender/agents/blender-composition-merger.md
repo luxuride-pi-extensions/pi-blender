@@ -1,7 +1,7 @@
 ---
 name: blender-composition-merger
 description: Blender composition merger — assembles a room's concerns into one coherent scene, fixing placement, joins and lighting across concerns WITHOUT joining meshes, and verifying the result against the scale contract.
-tools: subagent, read, blender_scene_info, blender_geometry_probe, blender_module_run, blender_montage, blender_read_only_python, blender_bridge_status, contact_supervisor
+tools: read, write, edit, blender_scene_info, blender_geometry_probe, blender_module_run, blender_montage, blender_read_only_python, blender_bridge_status, contact_supervisor
 # Point this at the installed extension directory for YOUR machine. There is no
 # `~` or env-var expansion for this field (pi-subagents only resolves `.`/`..`
 # style relative paths), so an absolute path is required. The copy of this file
@@ -130,6 +130,7 @@ outside the building. So judge your work with the interior presets:
 ```
 blender_montage {
   workspace,
+  moduleName: "merge",
   views: ["interior-corner", "interior-corner-left", "interior-doorway"],
   subject: ["Shell_Wall_South", "Counter"]
 }

@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { readFileSync, writeFileSync } from "node:fs";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { BRIDGE_ASSETS_DIR, loadTs } from "./paths.mjs";
+
+const cacheRoot = process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? tmpdir(), ".cache");
+mkdirSync(cacheRoot, { recursive: true });
+const BRIDGE_DIR = mkdtempSync(join(cacheRoot, "pi-blender-viewport-bridge-"));
+process.env.PI_BLENDER_BRIDGE_DIR = BRIDGE_DIR;
+after(() => rmSync(BRIDGE_DIR, { recursive: true, force: true }));
 
 const REPO = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const load = (name) => loadTs(join(REPO, name));
@@ -81,6 +86,7 @@ test("tool descriptions state window-only semantics and graceful refusal", () =>
 
 test("without watch window, blenderSwitchWorkspace reports switched: false with reason and does not throw", async () => {
 	const cacheDir = process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? tmpdir(), ".cache");
+	mkdirSync(cacheDir, { recursive: true });
 	const root = mkdtempSync(join(cacheDir, "pi-blender-viewport-test-"));
 	try {
 		const ws = initMockWorkspace(root);
@@ -100,6 +106,7 @@ test("without watch window, blenderSwitchWorkspace reports switched: false with 
 
 test("without watch window, blenderFocusView reports moved: false with reason and does not throw", async () => {
 	const cacheDir = process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? tmpdir(), ".cache");
+	mkdirSync(cacheDir, { recursive: true });
 	const root = mkdtempSync(join(cacheDir, "pi-blender-viewport-test-"));
 	try {
 		const ws = initMockWorkspace(root);

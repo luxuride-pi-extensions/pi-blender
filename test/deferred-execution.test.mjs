@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, existsSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { loadTs } from "./paths.mjs";
+
+const cacheRoot = process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? tmpdir(), ".cache");
+mkdirSync(cacheRoot, { recursive: true });
+const BRIDGE_DIR = mkdtempSync(join(cacheRoot, "pi-blender-deferred-bridge-"));
+process.env.PI_BLENDER_BRIDGE_DIR = BRIDGE_DIR;
+after(() => rmSync(BRIDGE_DIR, { recursive: true, force: true }));
 
 const REPO = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const load = (name) => loadTs(join(REPO, name));
@@ -17,6 +23,7 @@ const utils = await load("blender/utils.js");
 
 function scratchRoot() {
 	const cacheDir = process.env.XDG_CACHE_HOME ?? join(process.env.HOME ?? tmpdir(), ".cache");
+	mkdirSync(cacheDir, { recursive: true });
 	return mkdtempSync(join(cacheDir, "pi-blender-deferred-test-"));
 }
 
@@ -123,6 +130,7 @@ test("deferred dispatch does not hold bridge.lock and allows concurrent fast ope
 
 test("blenderRender with async: true returns handle immediately without blocking", async () => {
 	const root = scratchRoot();
+	let jobId;
 	try {
 		const ws = initMockWorkspace(root);
 
@@ -132,6 +140,7 @@ test("blenderRender with async: true returns handle immediately without blocking
 			renderMethod: "background",
 			async: true,
 		});
+		jobId = result.jobId;
 
 		assert.ok(result.jobId, "must return jobId");
 		assert.equal(result.state, "running");
@@ -140,6 +149,14 @@ test("blenderRender with async: true returns handle immediately without blocking
 		const bridgeStatus = await status.blenderBridgeStatus({ workspace: ws.workspacePath }, { isAlive: () => false });
 		assert.ok(bridgeStatus.inFlightJobs.some((j) => j.id === result.jobId));
 	} finally {
+		if (jobId) {
+			await jobs.cancelJob({ jobId, reason: "test cleanup" }).catch(() => {});
+			for (let i = 0; i < 40; i += 1) {
+				const st = await jobs.blenderJobStatus({ jobId }).catch(() => null);
+				if (!st || st.state !== "running") break;
+				await new Promise((r) => setTimeout(r, 25));
+			}
+		}
 		rmSync(root, { recursive: true, force: true });
 	}
 });

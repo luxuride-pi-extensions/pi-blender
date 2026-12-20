@@ -47,7 +47,9 @@ export const PI_INSTALL_DIR = process.env.PI_INSTALL_DIR ?? join(PI_AGENT_DIR, "
 /** This repository's node_modules, i.e. the tree the defaults are relative to. */
 export const NODE_MODULES = join(import.meta.dirname, "..", "node_modules");
 
-/** Newest pi release directory by name (versions sort correctly as strings). */
+const RELEASE_SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)/;
+
+/** Newest pi release directory by numeric semver (falling back to name order). */
 export function newestPiRelease() {
 	const releases = join(PI_INSTALL_DIR, "releases");
 	if (!existsSync(releases)) {
@@ -60,7 +62,21 @@ export function newestPiRelease() {
 	if (names.length === 0) {
 		throw new Error(`No pi release under ${releases} contains a node_modules directory.`);
 	}
-	names.sort();
+	names.sort((a, b) => {
+		const ma = RELEASE_SEMVER_RE.exec(a);
+		const mb = RELEASE_SEMVER_RE.exec(b);
+		if (ma && mb) {
+			for (let i = 1; i <= 3; i += 1) {
+				const diff = Number.parseInt(ma[i], 10) - Number.parseInt(mb[i], 10);
+				if (diff !== 0) return diff;
+			}
+		} else if (ma) {
+			return 1;
+		} else if (mb) {
+			return -1;
+		}
+		return a.localeCompare(b);
+	});
 	const newest = names[names.length - 1];
 	return join(releases, newest);
 }

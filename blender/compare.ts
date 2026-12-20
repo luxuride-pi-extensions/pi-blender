@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { requestLiveBlenderCompare } from "./bridge.js";
 import { dispatchDeferredJob } from "./jobs.js";
+import { normalizeModuleName } from "./module-paths.js";
 import { normalizeViews } from "./montage.js";
 import type { CompareOptions, CompareResult, ComparisonDiff, DeferredJobHandle } from "./types.js";
 import { getIterationPaths, loadWorkspaceManifest } from "./workspace.js";
@@ -46,8 +47,9 @@ export async function blenderCompare(options: CompareOptions): Promise<CompareRe
 }
 
 async function executeCompare(options: CompareOptions): Promise<CompareResult> {
+	const moduleName = normalizeModuleName(options.moduleName);
 	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
-	const moduleDir = join(manifest.workspacePath, "modules", options.moduleName);
+	const moduleDir = join(manifest.workspacePath, "modules", moduleName);
 
 	// A stored packet already holds the current and previous pictures plus the
 	// plan they were taken with. When the caller asked for the default
@@ -157,8 +159,18 @@ export function storedPacketComparison(
 			.filter((run) => ("module" in run ? run.module : run.name) === options.moduleName)
 			.map((run) => run.sequence ?? run.iteration),
 	);
-	if (current.sequence !== latestSequence) return null;
-	const image = decodePng(readFileSync(packet.comparePath));
+	if ((current.sequence ?? current.iteration) !== latestSequence) return null;
+	let panelWidth = 640;
+	let panelHeight = 480;
+	try {
+		const image = decodePng(readFileSync(packet.comparePath));
+		if (image.width > 0 && image.height > 0) {
+			panelWidth = Math.max(1, Math.round(image.width / Math.max(1, panels.length)));
+			panelHeight = image.height;
+		}
+	} catch {
+		return null;
+	}
 	const previousIteration = Number(
 		packet.previousDir?.match(/iterations\/(\d+)/)?.[1] ?? Math.max(1, current.iteration - 1),
 	);
@@ -171,9 +183,9 @@ export function storedPacketComparison(
 		panelPaths: panels.map((panel) => panel.file),
 		views: ["stored"],
 		layout: {
-			panelWidth: 640,
-			panelHeight: 480,
-			aspect: 640 / 480,
+			panelWidth,
+			panelHeight,
+			aspect: panelWidth / panelHeight,
 			columns: panels.length,
 			rows: 1,
 		},
@@ -244,14 +256,16 @@ export function resolvePreviousCheckpoint(
 	const bySequence = new Map<number, { checkpointPath: string | undefined; iteration: number | undefined }>();
 	for (const run of manifest.branchRuns ?? []) {
 		if (run.module === moduleName) {
-			bySequence.set(run.sequence, { checkpointPath: run.checkpointPath, iteration: run.iteration });
+			const seq = run.sequence ?? run.iteration;
+			bySequence.set(seq, { checkpointPath: run.checkpointPath, iteration: run.iteration });
 		}
 	}
 	for (const run of manifest.moduleRuns ?? []) {
 		// branchRuns wins a shared sequence: it is the record that names the
 		// checkpoint the run started from, which is the state that run rendered.
-		if (run.name === moduleName && !bySequence.has(run.sequence)) {
-			bySequence.set(run.sequence, { checkpointPath: run.checkpointPath, iteration: run.iteration });
+		const seq = run.sequence ?? run.iteration;
+		if (run.name === moduleName && !bySequence.has(seq)) {
+			bySequence.set(seq, { checkpointPath: run.checkpointPath, iteration: run.iteration });
 		}
 	}
 	const runs = [...bySequence.entries()]

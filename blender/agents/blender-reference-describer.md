@@ -55,11 +55,12 @@ Caption check: <no caption supplied | agrees | differs — how, and which readin
 Confidence: <high | medium | low — say why when not high>
 ```
 
-The `Parts` line is load-bearing for a different reader: `blender_add_reference`
-stores the parts a critic must answer for one by one, and a part missing from this
-list is a part no critic will ever check. Keep each entry to a short noun phrase
-(`handle`, `sleeve`, `left wing`) — a phrase that reads as a sentence is dropped,
-because a checklist built from prose fails every model it is applied to.
+The `Parts` line is load-bearing for a different reader: when the manager
+registers the reference, it stores the parts a critic must answer for one by
+one, and a part missing from this list is a part no critic will ever check. Keep
+each entry to a short noun phrase (`handle`, `sleeve`, `left wing`) — a phrase
+that reads as a sentence is dropped, because a checklist built from prose fails
+every model it is applied to.
 
 The `Suggested caption` line is load-bearing. It becomes the caption field that
 every downstream brief carries, and no later agent can check it, so write it for

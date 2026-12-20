@@ -52,7 +52,10 @@ export async function blenderRecordIterationFact(options: {
 	return await updateManifest(
 		manifest.manifestPath,
 		(current) => {
-			const existing = current.iterationNotes?.[moduleName] ?? [];
+			const existing =
+				current.iterationNotes && Object.hasOwn(current.iterationNotes, moduleName)
+					? current.iterationNotes[moduleName] ?? []
+					: [];
 			// Same statement, same measurement: the newer run is the one that
 			// holds, so re-recording is an update rather than a duplicate line.
 			const deduped = existing.filter((fact) => fact.statement !== statement);

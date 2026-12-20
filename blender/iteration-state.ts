@@ -1,6 +1,7 @@
 import { MAX_ITERATIONS_PER_MODULE, PRESENT_SCORE_THRESHOLD } from "./critique.js";
 import { parseCritiqueLog } from "./ranking.js";
 import { readFile } from "node:fs/promises";
+import { normalizeModuleName } from "./module-paths.js";
 import { getWorkspaceCritiqueLogPath, loadWorkspaceManifest } from "./workspace.js";
 import { collectModuleGenerations, isComparableStateDigest } from "./generations.js";
 import type {
@@ -88,7 +89,7 @@ function resolveWasteGuard(args: {
       detail: "The last brief was followed by a run, but the content did not move. The fix is either absent from the script or was overwritten by another module's apply.",
     };
   }
-  if (verdict?.verdict === "continue" && previousScore !== undefined && verdict.score === previousScore) {
+  if (verdict?.verdict === "continue" && previousScore !== undefined && verdict.score === previousScore && fixLanded !== true) {
     return {
       kind: "score-stalled",
       detail: `Two consecutive critiques scored ${verdict.score}. The same approach is not converging; diagnose the specific axis, or reject the brief.`,
@@ -104,12 +105,16 @@ export async function blenderIterationState(options: {
   signal?: AbortSignal;
 }): Promise<IterationState> {
   const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
-  const moduleName = options.moduleName.trim();
-  if (!moduleName) {
-    throw new Error("blender_iteration_state requires the moduleName it is reporting on. One module's history cannot be summarised for all of them.");
+  const rawModuleName = options.moduleName.trim();
+  if (rawModuleName.length === 0) {
+    throw new Error("blender_iteration_state requires the moduleName to inspect.");
   }
+  const moduleName = normalizeModuleName(rawModuleName);
 
-  const budgetUsed = manifest.critiqueCounts?.[moduleName] ?? 0;
+  const budgetUsed =
+    manifest.critiqueCounts && Object.hasOwn(manifest.critiqueCounts, moduleName)
+      ? manifest.critiqueCounts[moduleName] ?? 0
+      : 0;
   const runs = collectRuns(manifest, moduleName);
   const newestBranchRun = (manifest.branchRuns ?? [])
     .filter((run) => run.module === moduleName)
@@ -130,7 +135,7 @@ export async function blenderIterationState(options: {
   // The critic judged a render, the render came from a run, and the fix is the
   // NEXT run. Landed means a later run moved the content.
   const judgedRun = verdict?.iteration === undefined ? undefined : runs.find((run) => run.iteration === verdict.iteration);
-  const laterRun = judgedRun ? runs.find((run) => run.iteration > judgedRun.iteration) : undefined;
+  const laterRun = judgedRun ? runs.find((run) => run.sequence > judgedRun.sequence) : undefined;
   const fixLanded =
     isComparableStateDigest(judgedRun?.stateDigest) && isComparableStateDigest(laterRun?.stateDigest)
       ? judgedRun.stateDigest !== laterRun.stateDigest
@@ -189,7 +194,10 @@ export async function blenderIterationState(options: {
       : undefined,
     previousScore: previousVerdict?.score,
     fixLanded,
-    knownFacts: manifest.iterationNotes?.[moduleName] ?? [],
+    knownFacts:
+      manifest.iterationNotes && Object.hasOwn(manifest.iterationNotes, moduleName)
+        ? manifest.iterationNotes[moduleName] ?? []
+        : [],
     wasteGuard: resolveWasteGuard({ budgetUsed, runs, verdict, previousScore: previousVerdict?.score, fixLanded }),
     timings,
   };

@@ -9,14 +9,14 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import test, { describe } from "node:test";
+import { dirname, join } from "node:path";
+import test, { after, describe } from "node:test";
 import { fileURLToPath } from "node:url";
 
 // Set PI_MANAGER_CORE_DIR if not already configured and present in standard sibling path
 if (!process.env.PI_MANAGER_CORE_DIR) {
 	const candidates = [
-		"/home/lux/Projects/pi-manager-core",
+		join(fileURLToPath(new URL(".", import.meta.url)), "..", "..", "pi-manager-core"),
 		join(homedir(), "Projects", "pi-manager-core"),
 	];
 	for (const candidate of candidates) {
@@ -38,9 +38,11 @@ const sceneInfo = await load("blender/scene-info.ts");
 const utils = await load("blender/utils.ts");
 
 // Ensure no-window bridge dir so tests run against the headless fallback
-const BRIDGE_DIR = join(homedir(), ".cache", "pi-blender-health-test-");
-mkdirSync(BRIDGE_DIR, { recursive: true });
-process.env.PI_BLENDER_BRIDGE_DIR = mkdtempSync(BRIDGE_DIR);
+const BRIDGE_PREFIX = join(homedir(), ".cache", "pi-blender-health-test-");
+mkdirSync(dirname(BRIDGE_PREFIX), { recursive: true });
+const BRIDGE_DIR = mkdtempSync(BRIDGE_PREFIX);
+process.env.PI_BLENDER_BRIDGE_DIR = BRIDGE_DIR;
+after(() => rmSync(BRIDGE_DIR, { recursive: true, force: true }));
 
 async function blenderAvailable() {
 	try {

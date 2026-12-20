@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { requestLiveBlenderMontage } from "./bridge.js";
 import { dispatchDeferredJob } from "./jobs.js";
 import type { DeferredJobHandle, MontageOptions, MontageResult } from "./types.js";
+import { normalizeModuleName } from "./module-paths.js";
 import { getIterationPaths, loadWorkspaceManifest } from "./workspace.js";
 
 /**
@@ -43,7 +44,8 @@ export async function blenderMontage(options: MontageOptions): Promise<MontageRe
 async function executeMontage(options: MontageOptions): Promise<MontageResult> {
 	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
 	const views = normalizeViews(options.views);
-	const outputDir = join(manifest.workspacePath, "modules", options.moduleName);
+	const moduleName = normalizeModuleName(options.moduleName);
+	const outputDir = join(manifest.workspacePath, "modules", moduleName);
 
 	const bridgeResult = await requestLiveBlenderMontage({
 		blendPath: manifest.blendPath,

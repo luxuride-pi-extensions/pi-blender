@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { copyFile, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { requestLiveBlenderExecutePython } from "./bridge.js";
@@ -68,36 +69,44 @@ export async function blenderExecutePython(options: ExecutePythonOptions): Promi
 			manifest.workspacePath,
 			"runs",
 			"ad-hoc",
-			`${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`,
+			`${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}-${randomUUID().slice(0, 8)}`,
 		);
 	}
-	await mkdir(runDir, { recursive: true });
+	let iterationReleased = false;
+	const releaseOnce = async () => {
+		if (iteration === null || iterationReleased) return;
+		iterationReleased = true;
+		await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+	};
+	let result: Awaited<ReturnType<typeof requestLiveBlenderExecutePython>>;
+	try {
+		await mkdir(runDir, { recursive: true });
 
+		const scriptPath = join(runDir, "script.py");
+		const logPath = join(runDir, "blender.log");
+		await copyFile(sourceScriptPath, scriptPath);
+
+		result = await requestLiveBlenderExecutePython({
+			blendPath: manifest.blendPath,
+			workspacePath: manifest.workspacePath,
+			iterationPath: runDir,
+			userScriptPath: scriptPath,
+			saveBeforePath: options.saveBefore ? join(runDir, "model.before.blend") : undefined,
+			saveAfter: options.saveAfter ?? true,
+			label: options.label,
+			timeoutMs: (options.timeoutSeconds ?? 120) * 1000,
+			signal: options.signal,
+		});
+
+		await writeFile(logPath, `${result.stdout}${result.stderr}`, "utf-8");
+	} catch (error) {
+		await releaseOnce();
+		throw error;
+	}
 	const scriptPath = join(runDir, "script.py");
 	const logPath = join(runDir, "blender.log");
-	await copyFile(sourceScriptPath, scriptPath);
-
-	const result = await requestLiveBlenderExecutePython({
-		blendPath: manifest.blendPath,
-		workspacePath: manifest.workspacePath,
-		iterationPath: runDir,
-		userScriptPath: scriptPath,
-		saveBeforePath: options.saveBefore ? join(runDir, "model.before.blend") : undefined,
-		saveAfter: options.saveAfter ?? true,
-		label: options.label,
-		timeoutMs: (options.timeoutSeconds ?? 120) * 1000,
-		signal: options.signal,
-	});
-
-	// Record the run dir even on failure: it holds the copied script and
-	// the log for exactly the run that failed, which is the first thing anyone
-	// debugging wants. A claimed counter was reserved above, so give the number
-	// back on failure — a failed run must not look like progress in the manifest.
-	await writeFile(logPath, `${result.stdout}${result.stderr}`, "utf-8");
 	if (result.exitCode !== 0) {
-		if (iteration !== null) {
-			await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
-		}
+		await releaseOnce();
 		// Both streams, not stderr-or-stdout: a failing script's traceback is on
 		// stderr and its own diagnostics are usually on stdout, so preferring
 		// stderr throws away the half that explains what the script was doing.

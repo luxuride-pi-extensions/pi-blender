@@ -20,7 +20,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { readFile, rename, rm } from "node:fs/promises";
+import { link, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 
 /**
@@ -52,7 +52,47 @@ export function setBeforeReclaimHookForTests(hook?: (lockPath: string, observed:
 	beforeReclaim = hook ?? null;
 }
 
+export async function publishLockAtomically(lockPath: string, content: string): Promise<boolean> {
+	const tmp = join(dirname(lockPath), `.${basename(lockPath)}.tmp-${process.pid}-${randomUUID()}`);
+	try {
+		await writeFile(tmp, content, "utf-8");
+		try {
+			await link(tmp, lockPath);
+			return true;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code === "EEXIST") return false;
+			if (code !== "ENOTSUP" && code !== "EPERM" && code !== "EXDEV" && code !== "EINVAL") {
+				throw error;
+			}
+		}
+	} finally {
+		await rm(tmp, { force: true }).catch(() => undefined);
+	}
+	// Filesystems without hard-link support fall back to exclusive open with
+	// guaranteed fd close and unlink on write failure.
+	let handle: Awaited<ReturnType<typeof open>>;
+	try {
+		handle = await open(lockPath, "wx");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+		throw error;
+	}
+	try {
+		await handle.writeFile(content, "utf-8");
+		await handle.close();
+		return true;
+	} catch (error) {
+		await handle.close().catch(() => undefined);
+		await rm(lockPath, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
+
 export async function reclaimLockIfUnchanged(lockPath: string, observed: string): Promise<boolean> {
+	// Never reclaim based on an empty observation: a peer that just created a
+	// lock with open("wx") before writing its bytes would also read as "".
+	if (observed.length === 0) return false;
 	const quarantine = join(
 		dirname(lockPath),
 		`.${basename(lockPath)}.reclaim-${process.pid}-${randomUUID()}`,
@@ -79,16 +119,17 @@ export async function reclaimLockIfUnchanged(lockPath: string, observed: string)
 	}
 
 	if (quarantined !== observed) {
-		// Someone else's lock. Put it back rather than deleting it. rename()
-		// would overwrite whatever is at the path now, so restore only into a
-		// path nobody has taken -- and if the path is occupied, leave the
-		// quarantine file where it is. Deleting a lock this process never judged
-		// is the exact failure this function exists to prevent, so a leftover
-		// artifact is strictly the better outcome.
+		// Someone else's lock. Put it back rather than deleting it. Use link()
+		// instead of rename() because POSIX rename() silently overwrites any
+		// newer lock that arrived at lockPath in the meantime. If link() fails
+		// with EEXIST, lockPath is already occupied by a newer lock, so leave it
+		// intact and clean up the quarantine copy.
 		try {
-			await rename(quarantine, lockPath);
+			await link(quarantine, lockPath);
 		} catch {
-			// lockPath is occupied again by a newer lock; nothing to restore onto.
+			// lockPath is occupied again by a newer lock; leave it untouched.
+		} finally {
+			await rm(quarantine, { force: true }).catch(() => undefined);
 		}
 		return false;
 	}

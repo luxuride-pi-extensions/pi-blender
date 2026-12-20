@@ -1783,24 +1783,29 @@ test("a comparison with only one run is refused rather than self-compared", { sk
 
 test("an unchanged rebuild reuses the picture instead of rendering it", { skip }, async () => {
 	const ws = await makeWorkspace();
-	writeScript(ws.workspacePath, "static", replaceBox("StaticPart", 2, 2, 2));
-	const first = await module.blenderModuleRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "static", timeoutSeconds: 300 });
-	assert.equal(first.changed, true);
-	assert.equal(first.reused, false);
-	const before = readFileSync(first.renderOutputPath);
-	const second = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "static", timeoutSeconds: 300 });
-	assert.equal(second.changed, false);
-	assert.equal(second.reused, true);
-	assert.equal(second.renderOutputPath, first.renderOutputPath);
-	assert.deepEqual(readFileSync(second.renderOutputPath), before);
-	// The file is the same one, so its measurements are carried over rather than
-	// re-taken by a second decode of a picture nothing changed.
-	if (first.renderStats) assert.deepEqual(second.renderStats, first.renderStats);
+	try {
+		writeScript(ws.workspacePath, "static", replaceBox("StaticPart", 2, 2, 2));
+		const first = await module.blenderModuleRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "static", timeoutSeconds: 300 });
+		assert.equal(first.changed, true);
+		assert.equal(first.reused, false);
+		const before = readFileSync(first.renderOutputPath);
+		const second = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "static", timeoutSeconds: 300 });
+		assert.equal(second.changed, false);
+		assert.equal(second.reused, true);
+		assert.equal(second.renderOutputPath, first.renderOutputPath);
+		assert.deepEqual(readFileSync(second.renderOutputPath), before);
+		// The file is the same one, so its measurements are carried over rather than
+		// re-taken by a second decode of a picture nothing changed.
+		if (first.renderStats) assert.deepEqual(second.renderStats, first.renderStats);
+	} finally {
+		rmSync(ws.root, { recursive: true, force: true });
+	}
 });
 
 test("a modifier setting is content, not a type name", { skip }, async () => {
 	const ws = await makeWorkspace();
-	const source = (width) => `
+	try {
+		const source = (width) => `
 import bpy
 obj = bpy.data.objects.get("BevelPart")
 if obj is None:
@@ -1810,51 +1815,63 @@ if obj is None:
 modifier = obj.modifiers.get("Bevel") or obj.modifiers.new("Bevel", "BEVEL")
 modifier.width = ${width}
 `;
-	writeScript(ws.workspacePath, "bevel", source("0.1"));
-	const first = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "bevel", timeoutSeconds: 300 });
-	assert.equal(first.changed, true);
-	await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["bevel"], timeoutSeconds: 300 });
-	writeScript(ws.workspacePath, "bevel", source("0.1"));
-	const repeat = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "bevel", timeoutSeconds: 300 });
-	assert.equal(repeat.changed, false);
-	writeScript(ws.workspacePath, "bevel", source("0.3"));
-	const resized = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "bevel", timeoutSeconds: 300 });
-	assert.equal(resized.changed, true);
+		writeScript(ws.workspacePath, "bevel", source("0.1"));
+		const first = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "bevel", timeoutSeconds: 300 });
+		assert.equal(first.changed, true);
+		await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["bevel"], timeoutSeconds: 300 });
+		writeScript(ws.workspacePath, "bevel", source("0.1"));
+		const repeat = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "bevel", timeoutSeconds: 300 });
+		assert.equal(repeat.changed, false);
+		writeScript(ws.workspacePath, "bevel", source("0.3"));
+		const resized = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "bevel", timeoutSeconds: 300 });
+		assert.equal(resized.changed, true);
+	} finally {
+		rmSync(ws.root, { recursive: true, force: true });
+	}
 });
 
 test("a changed picture option forces a render even when the content did not change", { skip }, async () => {
 	const ws = await makeWorkspace();
-	writeScript(ws.workspacePath, "static", replaceBox("StaticPart", 2, 2, 2));
-	const first = await module.blenderModuleRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "static", timeoutSeconds: 300 });
-	const before = readFileSync(first.renderOutputPath);
-	const second = await branch.blenderBranchRun({
-		cwd: ws.root, workspace: ws.workspacePath, moduleName: "static",
-		resolution: { x: 320, y: 240 }, timeoutSeconds: 300,
-	});
-	assert.equal(second.changed, false);
-	assert.equal(second.reused, false);
-	assert.notDeepEqual(readFileSync(second.renderOutputPath), before);
+	try {
+		writeScript(ws.workspacePath, "static", replaceBox("StaticPart", 2, 2, 2));
+		const first = await module.blenderModuleRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "static", timeoutSeconds: 300 });
+		const before = readFileSync(first.renderOutputPath);
+		const second = await branch.blenderBranchRun({
+			cwd: ws.root, workspace: ws.workspacePath, moduleName: "static",
+			resolution: { x: 320, y: 240 }, timeoutSeconds: 300,
+		});
+		assert.equal(second.changed, false);
+		assert.equal(second.reused, false);
+		assert.notDeepEqual(readFileSync(second.renderOutputPath), before);
+	} finally {
+		rmSync(ws.root, { recursive: true, force: true });
+	}
 });
 
 test("an unchanged branch is reported and not applied", { skip }, async () => {
 	const ws = await makeWorkspace();
-	writeScript(ws.workspacePath, "base", replaceBox("BasePart", 1, 1, 1));
-	writeScript(ws.workspacePath, "extra", replaceBox("ExtraPart", 1, 1, 1, 3, 0, 0));
-	await module.blenderModuleRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "base", timeoutSeconds: 300 });
-	const extra = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "extra", timeoutSeconds: 300 });
-	assert.equal(extra.changed, true);
-	const again = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "base", timeoutSeconds: 300 });
-	assert.equal(again.changed, false);
-	const applied = await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["base", "extra"], timeoutSeconds: 300 });
-	assert.deepEqual(applied.applied.map((entry) => entry.module), ["extra"]);
-	assert.ok(applied.skipped.some((entry) => entry.module === "base" && entry.reason === "unchanged"));
-	const manifest = JSON.parse(readFileSync(join(ws.workspacePath, "blender-workspace.json"), "utf8"));
-	assert.equal(manifest.branchRuns.find((run) => run.module === "base" && run.sequence === again.sequence).status, "unchanged");
+	try {
+		writeScript(ws.workspacePath, "base", replaceBox("BasePart", 1, 1, 1));
+		writeScript(ws.workspacePath, "extra", replaceBox("ExtraPart", 1, 1, 1, 3, 0, 0));
+		await module.blenderModuleRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "base", timeoutSeconds: 300 });
+		const extra = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "extra", timeoutSeconds: 300 });
+		assert.equal(extra.changed, true);
+		const again = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "base", timeoutSeconds: 300 });
+		assert.equal(again.changed, false);
+		const applied = await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["base", "extra"], timeoutSeconds: 300 });
+		assert.deepEqual(applied.applied.map((entry) => entry.module), ["extra"]);
+		assert.ok(applied.skipped.some((entry) => entry.module === "base" && entry.reason === "unchanged"));
+		const manifest = JSON.parse(readFileSync(join(ws.workspacePath, "blender-workspace.json"), "utf8"));
+		assert.equal(manifest.branchRuns.find((run) => run.module === "base" && run.sequence === again.sequence).status, "unchanged");
+	} finally {
+		rmSync(ws.root, { recursive: true, force: true });
+	}
 });
 
 test("a painted image on an existing material reaches model.blend", { skip }, async () => {
 	const ws = await makeWorkspace();
-	const setup = (green) => `
+	try {
+		const setup = (green) => `
 import bpy
 obj = bpy.data.objects.get("PaintBox")
 if obj is None:
@@ -1879,23 +1896,26 @@ node.image = image
 bsdf = tree.nodes.get("Principled BSDF")
 tree.links.new(node.outputs["Color"], bsdf.inputs["Base Color"])
 `;
-	writeScript(ws.workspacePath, "paint", setup(false));
-	const first = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "paint", timeoutSeconds: 300 });
-	assert.equal(first.changed, true);
-	await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["paint"], timeoutSeconds: 300 });
-	writeScript(ws.workspacePath, "paint", setup(true));
-	const painted = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "paint", timeoutSeconds: 300 });
-	assert.equal(painted.changed, true);
-	await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["paint"], timeoutSeconds: 300 });
-	writeScript(ws.workspacePath, "check", `
+		writeScript(ws.workspacePath, "paint", setup(false));
+		const first = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "paint", timeoutSeconds: 300 });
+		assert.equal(first.changed, true);
+		await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["paint"], timeoutSeconds: 300 });
+		writeScript(ws.workspacePath, "paint", setup(true));
+		const painted = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "paint", timeoutSeconds: 300 });
+		assert.equal(painted.changed, true);
+		await branch.blenderBranchApply({ cwd: ws.root, workspace: ws.workspacePath, modules: ["paint"], timeoutSeconds: 300 });
+		writeScript(ws.workspacePath, "check", `
 import bpy
 image = bpy.data.images["PaintTex"]
 green = image.pixels[1]
 if green < 0.5:
     raise RuntimeError(f"model.blend kept the old pixels: green={green}")
 `);
-	const check = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "check", timeoutSeconds: 300 });
-	assert.equal(check.changed, false);
+		const check = await branch.blenderBranchRun({ cwd: ws.root, workspace: ws.workspacePath, moduleName: "check", timeoutSeconds: 300 });
+		assert.equal(check.changed, false);
+	} finally {
+		rmSync(ws.root, { recursive: true, force: true });
+	}
 });
 
 test("a world edit is reported as unmergeable rather than unchanged", { skip }, async () => {

@@ -67,7 +67,7 @@ export async function blenderImageProbe(options: ImageProbeOptions): Promise<Ima
 	const path = resolveImagePath(options.path, manifest.workspacePath);
 	const { image, byteLength } = await readImage(path);
 
-	const background = options.background ?? [0, 0, 0];
+	const background = normalizeBackground(options.background);
 	const grid = normalizeGrid(options.grid);
 	const paletteLimit = normalizePaletteLimit(options.paletteLimit);
 	const tolerance = normalizeTolerance(options.tolerance);
@@ -82,7 +82,7 @@ export async function blenderImageProbe(options: ImageProbeOptions): Promise<Ima
 	}
 	if (subject.transparentPixels > 0) {
 		warnings.push(
-			`${subject.transparentPixels} of ${total} pixels are transparent and were counted as subject. On a film-transparent render the alpha channel is the subject mask and the background colour is irrelevant.`,
+			`${subject.transparentPixels} of ${total} pixels are transparent and were excluded from the subject mask. On a film-transparent render the alpha channel is the subject mask and the background colour is irrelevant.`,
 		);
 	}
 
@@ -174,8 +174,24 @@ function normalizeGrid(grid: [number, number] | undefined): { nx: number; ny: nu
 	return { nx: side(grid?.[0]), ny: side(grid?.[1]) };
 }
 
+function normalizeBackground(background: [number, number, number] | undefined): [number, number, number] {
+	if (!background) return [0, 0, 0];
+	if (
+		!Array.isArray(background) ||
+		background.length !== 3 ||
+		background.some((channel) => typeof channel !== "number" || !Number.isFinite(channel))
+	) {
+		throw new Error(`Invalid background color ${JSON.stringify(background)}; expected 3 finite numbers in [0, 1].`);
+	}
+	return [
+		Math.max(0, Math.min(1, background[0])),
+		Math.max(0, Math.min(1, background[1])),
+		Math.max(0, Math.min(1, background[2])),
+	];
+}
+
 function normalizeTolerance(tolerance: number | undefined): number {
-	if (tolerance === undefined || !Number.isFinite(tolerance)) return 0;
+	if (tolerance === undefined || !Number.isFinite(tolerance)) return DEFAULT_BACKDROP_TOLERANCE;
 	return Math.max(0, Math.min(1, tolerance));
 }
 
@@ -394,6 +410,7 @@ function measureEdgeSharpness(image: DecodedImage, mask: Uint8Array): number | n
 			const here = mask[offset + x];
 			const next = mask[offset + x + 1];
 			if (here === next) continue;
+			if ((image.pixels[(offset + x) * 4 + 3] ?? 255) <= ALPHA_CUTOFF) continue;
 			if ((image.pixels[(offset + x + 1) * 4 + 3] ?? 255) <= ALPHA_CUTOFF) continue;
 			total += Math.abs(lumaOf(image, offset + x) - lumaOf(image, offset + x + 1)) / 255;
 			crossings++;

@@ -133,6 +133,9 @@ function comfyUiEndpoint(override?: string): string {
 	} catch {
 		fail(`PI_BLENDER_COMFYUI_URL is not a URL: "${raw}". Expected something like http://127.0.0.1:8188.`);
 	}
+	if (url.protocol !== "http:" && url.protocol !== "https:") {
+		fail(`PI_BLENDER_COMFYUI_URL must use http: or https:, not "${url.protocol}".`);
+	}
 	if (fromOverride && !isLoopbackHost(url.hostname)) {
 		fail(
 			`comfyUrl must be a loopback address, not "${url.hostname}": the override is for code and ` +
@@ -144,8 +147,8 @@ function comfyUiEndpoint(override?: string): string {
 }
 
 /** A filename for the generated file, from the workflow output or the id. */
-function pickMeshFile(outputs: Record<string, Record<string, unknown>>): string | undefined {
-	const candidates: string[] = [];
+function pickMeshFile(outputs: Record<string, Record<string, unknown>>): { query: string; filename: string } | undefined {
+	const candidates: Array<{ query: string; filename: string }> = [];
 	for (const node of Object.values(outputs)) {
 		for (const value of Object.values(node)) {
 			if (!Array.isArray(value)) continue;
@@ -157,7 +160,10 @@ function pickMeshFile(outputs: Record<string, Record<string, unknown>>): string 
 				if (BLOCKOUT_EXTENSIONS.has(extname(filename).toLowerCase())) {
 					const subfolder = typeof record.subfolder === "string" ? record.subfolder : "";
 					const type = typeof record.type === "string" ? record.type : "output";
-					candidates.push(`${encodeURIComponent(filename)}?subfolder=${encodeURIComponent(subfolder)}&type=${encodeURIComponent(type)}`);
+					candidates.push({
+						filename,
+						query: `${encodeURIComponent(filename)}?subfolder=${encodeURIComponent(subfolder)}&type=${encodeURIComponent(type)}`,
+					});
 				}
 			}
 		}
@@ -165,18 +171,18 @@ function pickMeshFile(outputs: Record<string, Record<string, unknown>>): string 
 	return candidates[0];
 }
 
-/**
- * Queue the graph, wait for it, and download the mesh it produced.
- *
- * ComfyUI is a queue with no callback, so this is a submit-then-poll loop: POST
- * /prompt returns a prompt id, and /history/{id} starts describing the run only
- * once it has finished. A run that never appears times out rather than hanging
- * the tool.
- */
+const MAX_BLOCKOUT_DOWNLOAD_BYTES = 250 * 1024 * 1024;
+
+function comfyRequestSignal(deadline: number, callerSignal?: AbortSignal): AbortSignal {
+	const remaining = Math.max(1, Math.min(deadline - Date.now(), 60_000));
+	const timeoutSignal = AbortSignal.timeout(remaining);
+	return callerSignal ? AbortSignal.any([callerSignal, timeoutSignal]) : timeoutSignal;
+}
+
 async function generateWithComfyUi(
 	options: BlockoutGenerateOptions,
 	endpoint: string,
-	destination: string,
+	destinationBase: string,
 ): Promise<string> {
 	const timeoutMs = options.timeoutMs ?? COMFYUI_TIMEOUT_MS;
 	const deadline = Date.now() + timeoutMs;
@@ -189,8 +195,12 @@ async function generateWithComfyUi(
 			client_id: "pi-blender",
 			...(options.imagePath ? { extra_data: { reference_image: options.imagePath } } : {}),
 		}),
-		signal: options.signal,
+		redirect: "manual",
+		signal: comfyRequestSignal(deadline, options.signal),
 	});
+	if (queued.status >= 300 && queued.status < 400) {
+		fail(`ComfyUI /prompt redirected (${queued.status}); redirects are not followed.`);
+	}
 	if (!queued.ok) {
 		const detail = await queued.text().catch(() => "");
 		fail(`ComfyUI rejected the workflow: ${queued.status} ${queued.statusText}${detail ? ` — ${detail.slice(0, 400)}` : ""}`);
@@ -201,22 +211,31 @@ async function generateWithComfyUi(
 		fail(`ComfyUI did not return a prompt_id: ${JSON.stringify(submitted).slice(0, 400)}`);
 	}
 
-	let history: Record<string, ComfyUiHistoryEntry> = {};
+	let history: Record<string, ComfyUiHistoryEntry & { status?: { status_str?: string; messages?: unknown[] } }> = {};
 	for (;;) {
 		if (options.signal?.aborted) fail("Blockout generation was aborted.");
 		if (Date.now() > deadline) {
 			fail(`ComfyUI did not finish prompt ${promptId} within ${Math.round(timeoutMs / 1000)}s.`);
 		}
-		const polled = await fetch(`${endpoint}/history/${promptId}`, { signal: options.signal });
+		const polled = await fetch(`${endpoint}/history/${encodeURIComponent(promptId)}`, {
+			redirect: "manual",
+			signal: comfyRequestSignal(deadline, options.signal),
+		});
+		if (polled.status >= 300 && polled.status < 400) {
+			fail(`ComfyUI /history redirected (${polled.status}); redirects are not followed.`);
+		}
 		if (!polled.ok) {
 			fail(`ComfyUI history for prompt ${promptId} failed: ${polled.status} ${polled.statusText}`);
 		}
-		history = (await polled.json().catch(() => ({}))) as Record<string, ComfyUiHistoryEntry>;
+		history = (await polled.json().catch(() => ({}))) as typeof history;
 		if (history[promptId]) break;
 		await sleep(COMFYUI_POLL_MS, options.signal);
 	}
 
 	const entry = history[promptId] ?? {};
+	if (entry.status?.status_str === "error") {
+		fail(`ComfyUI failed prompt ${promptId}: ${JSON.stringify(entry.status.messages ?? entry.status).slice(0, 500)}`);
+	}
 	const meshFile = pickMeshFile(entry.outputs ?? {});
 	if (!meshFile) {
 		fail(
@@ -224,13 +243,45 @@ async function generateWithComfyUi(
 				"Set the workflow's output node to a mesh exporter and try again.",
 		);
 	}
-	const download = await fetch(`${endpoint}/view?filename=${meshFile}`, { signal: options.signal });
-	if (!download.ok) {
-		fail(`ComfyUI could not serve ${decodeURIComponent(meshFile)}: ${download.status} ${download.statusText}`);
+	const download = await fetch(`${endpoint}/view?filename=${meshFile.query}`, {
+		redirect: "manual",
+		signal: comfyRequestSignal(deadline, options.signal),
+	});
+	if (download.status >= 300 && download.status < 400) {
+		fail(`ComfyUI /view redirected (${download.status}); redirects are not followed.`);
 	}
-	const bytes = Buffer.from(await download.arrayBuffer());
+	if (!download.ok) {
+		fail(`ComfyUI could not serve ${meshFile.filename}: ${download.status} ${download.statusText}`);
+	}
+	const declared = Number(download.headers.get("content-length") ?? "0");
+	if (Number.isFinite(declared) && declared > MAX_BLOCKOUT_DOWNLOAD_BYTES) {
+		fail(`ComfyUI mesh download exceeds ${MAX_BLOCKOUT_DOWNLOAD_BYTES} bytes (${declared}).`);
+	}
+	const chunks: Uint8Array[] = [];
+	let total = 0;
+	const reader = download.body?.getReader();
+	if (reader) {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) break;
+			total += value.byteLength;
+			if (total > MAX_BLOCKOUT_DOWNLOAD_BYTES) {
+				await reader.cancel().catch(() => undefined);
+				fail(`ComfyUI mesh download exceeded ${MAX_BLOCKOUT_DOWNLOAD_BYTES} bytes while streaming.`);
+			}
+			chunks.push(value);
+		}
+	} else {
+		const buf = new Uint8Array(await download.arrayBuffer());
+		if (buf.byteLength > MAX_BLOCKOUT_DOWNLOAD_BYTES) {
+			fail(`ComfyUI mesh download exceeds ${MAX_BLOCKOUT_DOWNLOAD_BYTES} bytes.`);
+		}
+		chunks.push(buf);
+	}
+	const ext = extname(meshFile.filename).toLowerCase();
+	const destination = `${destinationBase}${BLOCKOUT_EXTENSIONS.has(ext) ? ext : ".glb"}`;
 	await mkdir(join(destination, ".."), { recursive: true });
-	await writeFile(destination, bytes);
+	await writeFile(destination, Buffer.concat(chunks));
 	return destination;
 }
 
@@ -283,13 +334,13 @@ async function importBlockout(
 	const storedPath = join(blockoutsDir, `${id}${extname(sourcePath).toLowerCase()}`);
 	if (sourcePath !== storedPath) await copyFile(sourcePath, storedPath);
 
-	if (!existsSync(blendPath)) await createBlockoutBlend(blendPath, options.cwd, options.signal);
+	await createBlockoutBlend(blendPath, options.cwd, options.signal);
 
 	const response = await requestBridge<BridgeBlockoutResponse>({
 		payload: {
 			type: "blockout-import",
 			blendPath,
-			sourcePath,
+			sourcePath: storedPath,
 			provider,
 			license: options.license,
 			prompt: options.prompt,
@@ -403,7 +454,7 @@ export async function blenderBlockoutGenerate(
 				'provider "local" needs a path to the .glb, .gltf or .obj you want to import as a blockout.',
 			);
 		}
-		const sourcePath = isAbsolute(options.path) ? options.path : resolve(options.cwd, options.path);
+		const sourcePath = isAbsolute(options.path) ? resolve(options.path) : resolve(options.cwd, options.path);
 		if (!existsSync(sourcePath)) {
 			fail(`Blockout source file does not exist: "${sourcePath}".`);
 		}
@@ -416,11 +467,12 @@ export async function blenderBlockoutGenerate(
 	// The download lands in a staging file first: the workspace is not read
 	// until there is geometry to put in it, so a workflow that produced nothing
 	// never leaves a half-created workspace behind.
-	const staging = join(tmpdir(), `pi-blockout-${process.pid}-${Date.now()}.glb`);
+	const stagingBase = join(tmpdir(), `pi-blockout-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+	let generatedPath: string | undefined;
 	try {
-		const generatedPath = await generateWithComfyUi(options, endpoint as string, staging);
+		generatedPath = await generateWithComfyUi(options, endpoint as string, stagingBase);
 		return await importBlockout(options, generatedPath, provider);
 	} finally {
-		await rm(staging, { force: true }).catch(() => undefined);
+		if (generatedPath) await rm(generatedPath, { force: true }).catch(() => undefined);
 	}
 }

@@ -4,7 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import test, { describe } from "node:test";
 
-import { BRIDGE_PROBES_DIR } from "./paths.mjs";
+import { BRIDGE_PROBES_DIR, detectBlenderArgv } from "./paths.mjs";
 
 /**
  * Run the Python probes against a real Blender.
@@ -27,18 +27,7 @@ import { BRIDGE_PROBES_DIR } from "./paths.mjs";
 
 /** Blender as a runnable argv prefix, or null when there is none. */
 function detectBlender() {
-	const candidates = [
-		["flatpak", "run", "org.blender.Blender"],
-		["blender"],
-	];
-	for (const prefix of candidates) {
-		const probe = spawnSync(prefix[0], [...prefix.slice(1), "--version"], {
-			encoding: "utf8",
-			timeout: 60_000,
-		});
-		if (!probe.error && probe.status === 0) return prefix;
-	}
-	return null;
+	return detectBlenderArgv();
 }
 
 /**

@@ -17,7 +17,7 @@ Workflow:
 7. If the complaint is a wrong side, wrong framing, or a reference from a different viewpoint, spawn `blender-camera-aligner` rather than a critic. It nests its own critics and never sees an image.
 8. If a structural or spatial problem is suspected (floating, buried, rotated, intersecting), spawn `blender-diagnostician` with the symptom and object names, then put its measured numbers into the worker's next brief. Never guess an offset yourself, and never ask a critic to estimate one from a picture.
 9. If the edit finishes an asset the user intends to hand off, spawn `blender-finalizer` once at the very end, after the last critic pass.
-10. If the user is manually setting a viewport perspective, capture it with `blender_save_view`. Otherwise workers manage their own agent-owned evaluation views.
+10. If a specific camera or viewpoint needs to be captured or aligned, delegate it to `blender-camera-aligner` (or `blender-critic`, which holds `blender_save_view`); the manager does not hold `blender_save_view`. Otherwise headless runs use their `cameraProfile`/`cameraShots` plan.
 11. The score, view-adequacy judgment, and next action land in `$workspace/critique.log` next to the render they describe. Loop rules (shared — keep byte-identical in every skill that runs the loop): run at most five critic iterations per module; the critic calls `blender_log_critique`; stop when the critic passes or the cap is reached. Before spending another run, call `blender_iteration_state`: an exhausted budget, two identical critiques, or an unchanged digest ends the loop. Present the result when the loop ends.
 12. Reuse the same explicit `workspace` across continuation turns.
 
@@ -27,9 +27,9 @@ Rules:
 - Live state rules: see the `blender-live-state` skill. Use the authoritative block for this turn only; never infer current selection from history.
 - When the request is ambiguous, state which active or selected object you resolved before dispatching a worker.
 - Base each new iteration on the critique from the prior render.
-- Treat camera/view management as part of the edit loop. If the current render angle is weak, have the worker save or update a better agent-owned view before the critic judges whether the edit worked.
-- Do not modify user-created views or cameras unless the user explicitly asks. If the current views are insufficient, have the worker create a new agent-owned saved view/camera for evaluation.
-- If the user does not specify a render view, workers may manage agent-owned evaluation views such as `agent_eval_main`, `agent_eval_wide`, or `agent_eval_detail`, and update them when renders show poor framing or miss important parts of the scene.
+- Treat camera/view management as part of the edit loop. If the current render angle is weak, pass an explicit `cameraProfile`/`cameraShots` plan or spawn `blender-camera-aligner` to establish a better saved view before the critic judges whether the edit worked.
+- Do not modify user-created views or cameras unless the user explicitly asks. If the current views are insufficient, use a separate saved view via `blender-camera-aligner` or a dedicated camera object inside the module script.
+- If the user does not specify a render view, headless runs select shots via `cameraProfile`/`cameraShots` and `blender-camera-aligner` manages any saved evaluation views; workers do not hold `blender_save_view`.
 - If the user specifies a render view or camera, treat it as locked unless the user explicitly asks to change it.
-- One module at a time: modules share `model.blend` and one live Blender UI, so a parallel spawn queues behind the first and then times out.
+- Independent modules may stage headless branches in parallel with `blender_branch_run` and merge once with `blender_branch_apply`; serialize runs through `blender-script-runner` only when a live watch window is open.
 - Explain what changed and what remains unchanged.

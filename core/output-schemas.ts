@@ -25,6 +25,17 @@ export const PREFLIGHT_OUTPUT_SCHEMA = {
 	},
 };
 
+export const EXPORT_VALIDATION_OUTPUT_SCHEMA = {
+	type: ["object", "null"],
+	additionalProperties: true,
+	description: "Export validation results against the selected profile, or null when skipped.",
+	properties: {
+		profile: { type: "string" },
+		ok: { type: "boolean" },
+		checks: { type: "array", items: { type: "object", additionalProperties: true } },
+	},
+};
+
 const STABLE_PROPERTIES = {
 	path: { type: "string", description: "Primary artifact this result is about." },
 	digest: { type: "string", description: "Content hash of the applied state, when one was measured." },
@@ -65,7 +76,7 @@ export const OUTPUT_SCHEMAS: Record<string, unknown> = {
 		additionalProperties: true,
 		properties: {
 			...STABLE_PROPERTIES,
-			status: { type: "string", description: "conflict when a contested module was skipped." },
+			status: { type: "string", description: "conflict when a contested module was skipped, applied otherwise." },
 			counts: {
 				type: "object",
 				additionalProperties: { type: "number" },
@@ -78,11 +89,12 @@ export const OUTPUT_SCHEMAS: Record<string, unknown> = {
 		additionalProperties: true,
 		properties: {
 			...STABLE_PROPERTIES,
+			validation: EXPORT_VALIDATION_OUTPUT_SCHEMA,
 			format: { type: "string" },
 			counts: {
 				type: "object",
 				additionalProperties: { type: "number" },
-				description: "bytes, meshCount, objectCount, textureCount.",
+				description: "bytes, meshCount, objects, textures, images.",
 			},
 		},
 	},

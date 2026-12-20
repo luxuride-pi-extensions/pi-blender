@@ -1,7 +1,7 @@
 import { recordBuildStage } from "./build-state.js";
 import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { getRunDirName } from "./module-paths.js";
+import { normalizeModuleName, getRunDirName } from "./module-paths.js";
 import type {
 	BlenderReference,
 	BlenderWorkspaceManifest,
@@ -25,11 +25,9 @@ export const MAX_ITERATIONS_PER_MODULE = 5;
 /**
  * Below this total the work is not presentable.
  *
- * Summed over SIX axes, so the equivalent bar on the old five was 8/10. Raising
- * it would be wrong: `validity` exists precisely to catch the failure that
- * totals cannot, and a 0 there has to be able to sink an otherwise excellent
- * asset, which only works while the bar sits where a 0-on-validity + perfect
- * elsewhere still fails it.
+ * Summed over SIX axes (max 12), so 8/12 is the bar where `validity`
+ * contributes directly to the score while remaining an independent tie-break
+ * in ranking.
  */
 export const PRESENT_SCORE_THRESHOLD = 8;
 
@@ -131,27 +129,71 @@ async function resolveExpectedParts(
 	manifest: BlenderWorkspaceManifest,
 	moduleName: string,
 	iteration: number,
+	referenceId?: string,
 ): Promise<string[]> {
 	const references: BlenderReference[] = manifest.references ?? [];
+	if (referenceId) {
+		const found = references.find((entry) => entry.id === referenceId);
+		if (!found) {
+			throw new Error(`Reference "${referenceId}" was not found in workspace manifest.`);
+		}
+		return found.parts ?? [];
+	}
+	let safeModuleName: string;
+	try {
+		safeModuleName = normalizeModuleName(moduleName);
+	} catch {
+		return [];
+	}
 	const packetPath = join(
 		manifest.workspacePath,
 		"modules",
-		moduleName,
+		safeModuleName,
 		"iterations",
 		getRunDirName(iteration),
 		"packet.json",
 	);
-	let packet: { reference?: { path?: string } | null };
+	let packet: { reference?: { id?: string | null; path?: string; sourcePath?: string } | null };
 	try {
-		packet = JSON.parse(await readFile(packetPath, "utf8")) as { reference?: { path?: string } | null };
+		packet = JSON.parse(await readFile(packetPath, "utf8")) as {
+			reference?: { id?: string | null; path?: string; sourcePath?: string } | null;
+		};
 	} catch {
 		// No packet is not an error: a critique can judge a render that was never
 		// run through a branch, and there is then no reference to check against.
 		return [];
 	}
-	const path = packet.reference?.path;
-	if (!path) return [];
-	return references.find((entry) => entry.path === path)?.parts ?? [];
+	const ref = packet.reference;
+	if (!ref) return [];
+	if (ref.id) {
+		const byId = references.find((entry) => entry.id === ref.id);
+		if (byId) return byId.parts ?? [];
+	}
+	if (ref.sourcePath) {
+		const bySource = references.find((entry) => entry.path === ref.sourcePath);
+		if (bySource) return bySource.parts ?? [];
+	}
+	if (ref.path) {
+		const byPath = references.find((entry) => entry.path === ref.path);
+		if (byPath) return byPath.parts ?? [];
+	}
+	return [];
+}
+
+function partsMatch(expectedNormalized: string, answerNormalized: string): boolean {
+	if (!expectedNormalized || !answerNormalized) return false;
+	if (expectedNormalized === answerNormalized) return true;
+	const expectedTokens = expectedNormalized.split(" ").filter(Boolean);
+	const answerTokens = answerNormalized.split(" ").filter(Boolean);
+	if (expectedTokens.length === 0 || answerTokens.length === 0) return false;
+	// Match only on whole-word token containment so a single-letter or empty
+	// checklist entry cannot match unrelated parts.
+	const answerSet = new Set(answerTokens);
+	const expectedSet = new Set(expectedTokens);
+	return (
+		expectedTokens.every((token) => answerSet.has(token)) ||
+		answerTokens.every((token) => expectedSet.has(token))
+	);
 }
 
 /**
@@ -177,7 +219,7 @@ export function findPartGaps(expectedParts: string[], checklist: PartChecklistEn
 		evidenced: entry.evidence.trim().length > 0,
 	}));
 	const answered = (key: string) =>
-		answers.find((answer) => answer.name === key || answer.name.includes(key) || key.includes(answer.name));
+		answers.find((answer) => answer.name.length > 0 && partsMatch(key, answer.name));
 
 	for (const expected of expectedParts) {
 		const key = normalizePart(expected);
@@ -192,7 +234,7 @@ export function findPartGaps(expectedParts: string[], checklist: PartChecklistEn
 	// named it: the critic looked and found nothing, which is a finding.
 	for (const answer of answers) {
 		if (answer.present || answer.name.length === 0) continue;
-		if (expectedParts.some((expected) => normalizePart(expected) === answer.name)) continue;
+		if (expectedParts.some((expected) => partsMatch(normalizePart(expected), answer.name))) continue;
 		gaps.push(answer.part);
 	}
 
@@ -313,7 +355,12 @@ export async function blenderLogCritique(options: CritiqueLogOptions): Promise<C
 	// branch reads, because a presenting critique never looks at the budget.
 	// Zero is safe to pass because it can only ever read as "budget not spent",
 	// which is the same answer a claim about to happen would give.
-	let expectedParts = await resolveExpectedParts(manifest, moduleName, options.iteration ?? manifest.latestIteration);
+	let expectedParts = await resolveExpectedParts(
+		manifest,
+		moduleName,
+		options.iteration ?? manifest.latestIteration,
+		options.referenceId,
+	);
 	const preClaim = resolveCritiqueVerdict({
 		axes,
 		viewAdequacy: options.viewAdequacy,
@@ -345,7 +392,7 @@ export async function blenderLogCritique(options: CritiqueLogOptions): Promise<C
 	// The packet belongs to the claimed iteration, which can differ from the one
 	// read above when a sibling module finished in between.
 	if (options.iteration === undefined && iteration !== manifest.latestIteration) {
-		expectedParts = await resolveExpectedParts(manifest, moduleName, iteration);
+		expectedParts = await resolveExpectedParts(manifest, moduleName, iteration, options.referenceId);
 	}
 
 	const { verdict, score, viewUsable, shouldPresent, iterationBudgetExceeded, axes: scoredAxes, partGaps } =
@@ -397,36 +444,38 @@ export async function blenderLogCritique(options: CritiqueLogOptions): Promise<C
 	// missing, and a reader who has to reconstruct that from the render stops
 	// trusting the log. Only printed when there is something to print, so the
 	// common no-reference critique does not grow two empty lines.
+	const safeLine = (value: string) => value.replace(/[\r\n]+/g, " ").trim();
+	const safeModuleName = safeLine(moduleName);
 	const partLines: string[] = [];
 	if (partChecklist.length > 0 || expectedParts.length > 0) {
 		const present = partChecklist.filter((entry) => entry.present).length;
 		partLines.push(
 			`Parts: ${present}/${partChecklist.length} marked present` +
 				(expectedParts.length > 0 ? ` of ${expectedParts.length} the reference names` : "") +
-				(partGaps.length > 0 ? ` — unvouched: ${partGaps.join(", ")}` : ""),
+				(partGaps.length > 0 ? ` — unvouched: ${partGaps.map(safeLine).join(", ")}` : ""),
 		);
 		for (const item of partChecklist) {
-			partLines.push(`- ${item.part}: ${item.present ? "present" : "ABSENT"} — ${item.evidence}`);
+			partLines.push(`- ${safeLine(item.part)}: ${item.present ? "present" : "ABSENT"} — ${safeLine(item.evidence)}`);
 		}
 		for (const gap of partGaps) {
 			if (partChecklist.some((item) => item.part === gap)) continue;
-			partLines.push(`- ${gap}: not answered by the checklist`);
+			partLines.push(`- ${safeLine(gap)}: not answered by the checklist`);
 		}
 	}
 	const silhouetteLine = silhouetteIoU && Object.keys(silhouetteIoU).length > 0
-		? `Silhouette IoU: ${Object.entries(silhouetteIoU).map(([view, value]) => `${view} ${value}`).join(", ")}`
+		? `Silhouette IoU: ${Object.entries(silhouetteIoU).map(([view, value]) => `${safeLine(view)} ${value}`).join(", ")}`
 		: undefined;
 	const logBlock = [
-		`[${loggedAt}] iteration_${String(iteration).padStart(2, "0")} module=${moduleName} budget ${claimed.budgetUsed}/${MAX_ITERATIONS_PER_MODULE}`,
+		`[${loggedAt}] iteration_${String(iteration).padStart(2, "0")} module=${safeModuleName} budget ${claimed.budgetUsed}/${MAX_ITERATIONS_PER_MODULE}`,
 		`Score: ${score}/${SIX_AXES.length * MAX_SCORE_PER_AXIS}`,
 		...axisLines,
-		`View adequacy: ${options.viewAdequacy}/${MAX_SCORE_PER_AXIS} — ${options.viewNote}`,
+		`View adequacy: ${options.viewAdequacy}/${MAX_SCORE_PER_AXIS} — ${safeLine(options.viewNote)}`,
 		...(silhouetteLine ? [silhouetteLine] : []),
 		...partLines,
 		"Issues:",
-		...(options.issues.length > 0 ? options.issues.map((issue) => `- ${issue}`) : ["- none"]),
-		`Next action: ${options.nextAction}`,
-		decisionLine(entry),
+		...(options.issues.length > 0 ? options.issues.map((issue) => `- ${safeLine(issue)}`) : ["- none"]),
+		`Next action: ${safeLine(options.nextAction)}`,
+		decisionLine({ ...entry, rejectReason: entry.rejectReason ? safeLine(entry.rejectReason) : undefined }),
 		"",
 	].join("\n");
 

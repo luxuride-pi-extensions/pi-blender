@@ -52,10 +52,17 @@ export function readBuildState(manifest: Pick<BlenderWorkspaceManifest, "build">
 	return { stage, history: manifest.build?.history ?? [] };
 }
 
+const MANUAL_BUILD_STAGES: ReadonlySet<string> = new Set(["intake", "planned", "finalized"]);
+const WORK_BUILD_STAGES: ReadonlySet<string> = new Set(["staged", "applied", "merged", "critiqued"]);
+
 export function assertBuildTransition(current: BuildStage, next: BuildStage): void {
-	if (NEXT[current].includes(next)) return;
+	const allowed = Object.hasOwn(NEXT, current) ? NEXT[current] : undefined;
+	if (!allowed) {
+		throw new Error(`Unknown build stage "${current}"; expected one of ${BUILD_STAGES.join(", ")}.`);
+	}
+	if (allowed.includes(next)) return;
 	throw new Error(
-		`The build is at "${current}" and cannot move to "${next}". Allowed: ${NEXT[current].join(", ")}.`,
+		`The build is at "${current}" and cannot move to "${next}". Allowed: ${allowed.join(", ")}.`,
 	);
 }
 
@@ -88,13 +95,21 @@ export async function recordBuildStage(
 export function buildExportGate(manifest: Pick<BlenderWorkspaceManifest, "build">, allowUnfinalized: boolean): string | null {
 	const state = readBuildState(manifest);
 	if (allowUnfinalized || state.stage === "finalized" || state.stage === "exported") return null;
-	if (!manifest.build || state.stage === "intake" || state.stage === "planned") return null;
+	if (!manifest.build) return null;
+	const hasWork = state.history.some((entry) => WORK_BUILD_STAGES.has(entry.stage));
+	if (!hasWork && (state.stage === "intake" || state.stage === "planned")) return null;
 	return `The build is at "${state.stage}", not "finalized". Run the finalizer first, or pass allowUnfinalized: true when exporting a deliberate intermediate state.`;
 }
 
 export async function blenderBuildStatus(options: { cwd: string; workspace: string; signal?: AbortSignal }) {
+	if (options.signal?.aborted) {
+		throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Operation aborted.");
+	}
 	const { loadWorkspaceManifest } = await import("./workspace.js");
 	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
+	if (options.signal?.aborted) {
+		throw options.signal.reason instanceof Error ? options.signal.reason : new Error("Operation aborted.");
+	}
 	const state = readBuildState(manifest);
 	const modules = [...new Set((manifest.branchRuns ?? []).map((run) => run.module))];
 	return {
@@ -114,10 +129,17 @@ export async function blenderBuildAdvance(options: {
 	actor?: string;
 	signal?: AbortSignal;
 }) {
+	if (typeof options.stage !== "string" || !MANUAL_BUILD_STAGES.has(options.stage)) {
+		throw new Error(
+			`blender_build_advance only accepts manual stages (${[...MANUAL_BUILD_STAGES].join(", ")}); got "${String(options.stage)}".`,
+		);
+	}
+	if (typeof options.evidence !== "string" || options.evidence.trim().length === 0) {
+		throw new Error("blender_build_advance needs evidence: what was checked or produced for this stage.");
+	}
 	const { loadWorkspaceManifest } = await import("./workspace.js");
 	const manifest = await loadWorkspaceManifest(options.cwd, options.workspace);
 	const evidence = options.evidence.trim();
-	if (evidence.length === 0) throw new Error("blender_build_advance needs evidence: what was checked or produced for this stage.");
 	return recordBuildStage(manifest.manifestPath, options.stage, evidence, {
 		actor: options.actor ?? "blender-manager",
 		signal: options.signal,

@@ -25,7 +25,8 @@
  * EPERM means running, not dead.
  */
 
-import { linkSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { closeSync, linkSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { getBlenderBridgeDir } from "../config.js";
 
@@ -181,13 +182,17 @@ function slotPath(index: number): string {
 	return join(slotsDir(), `slot-${index}.json`);
 }
 
+function isValidPid(value: unknown): value is number {
+	return typeof value === "number" && Number.isInteger(value) && value > 0;
+}
+
 function readSlot(path: string): SlotRecord | null {
 	try {
 		const parsed = JSON.parse(readFileSync(path, "utf-8")) as Partial<SlotRecord>;
-		if (typeof parsed.owner !== "number" || typeof parsed.limit !== "number") return null;
+		if (!isValidPid(parsed.owner) || typeof parsed.limit !== "number" || !Number.isFinite(parsed.limit)) return null;
 		return {
 			owner: parsed.owner,
-			blenderPid: typeof parsed.blenderPid === "number" ? parsed.blenderPid : undefined,
+			blenderPid: isValidPid(parsed.blenderPid) ? parsed.blenderPid : undefined,
 			limit: parsed.limit,
 			at: typeof parsed.at === "string" ? parsed.at : "",
 		};
@@ -196,15 +201,45 @@ function readSlot(path: string): SlotRecord | null {
 	}
 }
 
-function writeSlot(path: string, record: SlotRecord, exclusive: boolean): void {
-	const tmp = `${path}.${process.pid}.tmp`;
-	writeFileSync(tmp, JSON.stringify(record), { flag: "wx" });
+function writeSlot(path: string, record: SlotRecord & { token?: string }, exclusive: boolean): boolean {
+	const payload = JSON.stringify(record);
+	const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
+	writeFileSync(tmp, payload, { flag: "wx" });
 	try {
-		// A link is the exclusive, atomic publish: the slot appears complete or
-		// not at all, so a concurrent reader never sees a truncated record and
-		// frees an index that is already taken.
-		if (exclusive) linkSync(tmp, path);
-		else renameSync(tmp, path);
+		if (exclusive) {
+			try {
+				linkSync(tmp, path);
+				return true;
+			} catch (error) {
+				const code = (error as NodeJS.ErrnoException).code;
+				if (code === "EEXIST") return false;
+				if (code !== "ENOTSUP" && code !== "EPERM" && code !== "EXDEV" && code !== "EINVAL") {
+					throw error;
+				}
+			}
+			let fd: number;
+			try {
+				fd = openSync(path, "wx");
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "EEXIST") return false;
+				throw error;
+			}
+			try {
+				writeFileSync(fd, payload);
+			} catch (error) {
+				try {
+					closeSync(fd);
+				} catch {
+					// Ignore close error.
+				}
+				rmSync(path, { force: true });
+				throw error;
+			}
+			closeSync(fd);
+			return true;
+		}
+		renameSync(tmp, path);
+		return true;
 	} finally {
 		rmSync(tmp, { force: true });
 	}
@@ -236,12 +271,17 @@ function liveSlots(): { live: SlotRecord[]; free: number[] } {
 		const path = slotPath(index);
 		const record = readSlot(path);
 		if (!record) {
+			let removed = false;
 			try {
-				if (Date.now() - statSync(path).mtimeMs > SLOT_STALE_MS) rmSync(path, { force: true });
-			} catch {
-				// Vanished between read and stat; the next sweep sees the truth.
+				if (Date.now() - statSync(path).mtimeMs > SLOT_STALE_MS) {
+					rmSync(path, { force: true });
+					removed = true;
+				}
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code === "ENOENT") removed = true;
 			}
-			free.push(index);
+			if (removed) free.push(index);
+			else live.push({ owner: 0, limit: Number.MAX_SAFE_INTEGER, at: "" });
 			continue;
 		}
 		const ownerDead = !pidIsRunning(record.owner);
@@ -275,40 +315,64 @@ function liveSlots(): { live: SlotRecord[]; free: number[] } {
  * checked -- the age covers a reused pid, and a wait that outlives a whole
  * admission is not a healthy lock either.
  */
-function tryLockAdmission(): boolean {
-	const path = join(slotsDir(), ADMISSION_LOCK_NAME);
+function removeIfContentMatches(path: string, observed: string): boolean {
+	if (observed.length === 0) return false;
+	const quarantine = `${path}.reclaim-${process.pid}-${randomUUID()}`;
 	try {
-		writeSlot(path, { owner: process.pid, limit: 0, at: new Date().toISOString() }, true);
+		renameSync(path, quarantine);
+	} catch {
+		return false;
+	}
+	try {
+		const actual = readFileSync(quarantine, "utf-8");
+		if (actual !== observed) {
+			try {
+				linkSync(quarantine, path);
+			} catch {
+				// Newer lock already at path; leave it alone.
+			}
+			return false;
+		}
 		return true;
 	} catch {
-		let pid: number | null = null;
-		try {
-			const parsed = JSON.parse(readFileSync(path, "utf-8")) as { pid?: unknown; owner?: unknown };
-			const holder = parsed.pid ?? parsed.owner;
-			pid = typeof holder === "number" ? holder : null;
-		} catch {
-			// A torn or vanished lock is handled by the age check below.
-		}
-		let stale = pid !== null && !pidIsRunning(pid);
-		try {
-			stale = stale || Date.now() - statSync(path).mtimeMs > SLOT_STALE_MS;
-		} catch {
-			// Vanished between the open and the stat: the next attempt can take it.
-		}
-		if (stale) {
-			try {
-				rmSync(path, { force: true });
-			} catch {
-				// Another process won the sweep; retrying is correct either way.
-			}
-		}
 		return false;
+	} finally {
+		rmSync(quarantine, { force: true });
 	}
 }
 
-function unlockAdmission(): void {
+function tryLockAdmission(): string | null {
+	const path = join(slotsDir(), ADMISSION_LOCK_NAME);
+	const record = { owner: process.pid, limit: 0, at: new Date().toISOString(), token: randomUUID() };
+	const payload = JSON.stringify(record);
+	if (writeSlot(path, record, true)) {
+		return payload;
+	}
+	let observed = "";
+	let pid: number | null = null;
 	try {
-		rmSync(join(slotsDir(), ADMISSION_LOCK_NAME), { force: true });
+		observed = readFileSync(path, "utf-8");
+		const parsed = JSON.parse(observed) as { pid?: unknown; owner?: unknown };
+		const holder = parsed.pid ?? parsed.owner;
+		pid = isValidPid(holder) ? holder : null;
+	} catch {
+		// A torn or vanished lock is handled by the age check below.
+	}
+	let stale = pid !== null && !pidIsRunning(pid);
+	try {
+		stale = stale || Date.now() - statSync(path).mtimeMs > SLOT_STALE_MS;
+	} catch {
+		return null;
+	}
+	if (stale && observed.length > 0) {
+		removeIfContentMatches(path, observed);
+	}
+	return null;
+}
+
+function unlockAdmission(tokenPayload: string): void {
+	try {
+		removeIfContentMatches(join(slotsDir(), ADMISSION_LOCK_NAME), tokenPayload);
 	} catch {
 		// A mutex that cannot be removed blocks until its age makes it stale.
 	}
@@ -354,10 +418,11 @@ export async function acquireHeadlessSlot(
 	}
 	const effective = Math.max(1, Math.trunc(limit));
 	const deadline = Date.now() + (options?.deadlineMs ?? SLOT_WAIT_DEADLINE_MS);
-	let lastLive = liveSlots().live.length;
+	let lastLive = 0;
 	for (;;) {
 		if (options?.signal?.aborted) throw new Error("Headless slot wait was aborted.");
-		if (tryLockAdmission()) {
+		const lockPayload = tryLockAdmission();
+		if (lockPayload !== null) {
 			try {
 				const { live, free } = liveSlots();
 				lastLive = live.length;
@@ -365,15 +430,21 @@ export async function acquireHeadlessSlot(
 				if (live.length < capacity) {
 					for (const index of free) {
 						try {
-							writeSlot(slotPath(index), { owner: process.pid, limit: effective, at: new Date().toISOString() }, true);
-							return { index, path: slotPath(index), limit: effective };
+							const created = writeSlot(
+								slotPath(index),
+								{ owner: process.pid, limit: effective, at: new Date().toISOString() },
+								true,
+							);
+							if (created) {
+								return { index, path: slotPath(index), limit: effective };
+							}
 						} catch {
 							// Taken between the sweep and this write; try the next index.
 						}
 					}
 				}
 			} finally {
-				unlockAdmission();
+				unlockAdmission(lockPayload);
 			}
 		}
 		if (Date.now() > deadline) {

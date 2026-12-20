@@ -112,11 +112,16 @@ function parseApiFile(filePath: string, content: string, rootDocsDir: string): P
 			signature = sigMatch[1].trim();
 		}
 
-		// Detect summary (first line after signature or heading that is not empty/code)
+		// Detect summary (first non-empty prose line outside fenced code blocks)
 		let summary = "";
+		let inCodeFence = false;
 		for (const line of currentLines) {
 			const trimmed = line.trim();
-			if (!trimmed || trimmed.startsWith("#") || trimmed.startsWith("```") || trimmed.startsWith("-")) {
+			if (trimmed.startsWith("```")) {
+				inCodeFence = !inCodeFence;
+				continue;
+			}
+			if (inCodeFence || !trimmed || trimmed.startsWith("#") || trimmed.startsWith("-")) {
 				continue;
 			}
 			summary = trimmed;
@@ -193,7 +198,9 @@ function loadApiEntries(docsDir: string): ParsedApiEntry[] {
 	const entries: ParsedApiEntry[] = [];
 
 	if (existsSync(apiDir)) {
-		const files = readdirSync(apiDir).filter((f) => f.endsWith(".md") || f.endsWith(".rst"));
+		const files = readdirSync(apiDir, { withFileTypes: true })
+			.filter((entry) => entry.isFile() && (entry.name.endsWith(".md") || entry.name.endsWith(".rst")))
+			.map((entry) => entry.name);
 		for (const file of files) {
 			const fullPath = join(apiDir, file);
 			const content = readFileSync(fullPath, "utf8");
@@ -218,7 +225,9 @@ function loadManualSections(docsDir: string): ParsedManualSection[] {
 	const sections: ParsedManualSection[] = [];
 
 	if (existsSync(manualDir)) {
-		const files = readdirSync(manualDir).filter((f) => f.endsWith(".md") || f.endsWith(".rst"));
+		const files = readdirSync(manualDir, { withFileTypes: true })
+			.filter((entry) => entry.isFile() && (entry.name.endsWith(".md") || entry.name.endsWith(".rst")))
+			.map((entry) => entry.name);
 		for (const file of files) {
 			const fullPath = join(manualDir, file);
 			const relPath = relative(docsDir, fullPath);
@@ -307,9 +316,9 @@ export async function blenderGetPythonApiDocs(options: {
 
 	// Wildcard search (e.g. bpy.ops.mesh.* or bpy.types.* or bpy.*)
 	if (rawId.endsWith("*")) {
-		const prefix = rawId.slice(0, -1);
+		const prefixLower = rawId.slice(0, -1).toLowerCase();
 		const matches = entries
-			.filter((e) => e.identifier.startsWith(prefix))
+			.filter((e) => e.identifier.toLowerCase().startsWith(prefixLower))
 			.map((e) => ({
 				identifier: e.identifier,
 				summary: e.summary,
@@ -391,7 +400,8 @@ export async function blenderSearchApiDocs(options: {
 
 	const docsDir = resolveDocsDir(options.docsDir);
 	const entries = loadApiEntries(docsDir);
-	const limit = Math.max(1, Math.min(options.limit ?? 10, 50));
+	const rawLimit = typeof options.limit === "number" && Number.isFinite(options.limit) ? options.limit : 10;
+	const limit = Math.max(1, Math.min(Math.floor(rawLimit), 50));
 
 	const lowerQuery = rawQuery.toLowerCase();
 	const queryTokens = lowerQuery.split(/\s+/).filter((t) => t.length > 0);
@@ -471,7 +481,8 @@ export async function blenderSearchManualDocs(options: {
 
 	const docsDir = resolveDocsDir(options.docsDir);
 	const sections = loadManualSections(docsDir);
-	const limit = Math.max(1, Math.min(options.limit ?? 10, 50));
+	const rawLimit = typeof options.limit === "number" && Number.isFinite(options.limit) ? options.limit : 10;
+	const limit = Math.max(1, Math.min(Math.floor(rawLimit), 50));
 
 	const lowerQuery = rawQuery.toLowerCase();
 	const queryTokens = lowerQuery.split(/\s+/).filter((t) => t.length > 0);

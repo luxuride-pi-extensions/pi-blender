@@ -55,8 +55,8 @@ export function parsePolyHaven(
 			id: asset.id,
 			name: asset.name,
 			kind,
-			pageUrl: `https://polyhaven.com/a/${asset.id}`,
-			previewUrl: `https://cdn.polyhaven.com/asset_img/thumbs/${asset.id}.png?width=256`,
+			pageUrl: `https://polyhaven.com/a/${encodeURIComponent(asset.id)}`,
+			previewUrl: `https://cdn.polyhaven.com/asset_img/thumbs/${encodeURIComponent(asset.id)}.png?width=256`,
 			license: "CC0-1.0",
 			credit: `Poly Haven — ${asset.name}`,
 			tags: asset.tags,
@@ -111,17 +111,17 @@ export async function searchReferenceSources(options: ReferenceSearchOptions): P
 			limit: String(limit),
 			include: "displayData",
 		});
-		await rateLimit();
+		await rateLimit(options.signal);
 		const response = await request(`https://ambientcg.com/api/v2/full_json?${query}`, {
-			signal: options.signal,
+			signal: withTimeout(options.signal),
 			headers: { "User-Agent": USER_AGENT },
 		});
 		if (!response.ok) throw new Error(`ambientCG search failed: HTTP ${response.status}`);
 		return parseAmbientCg(await response.json(), options.query, limit).slice(0, limit);
 	}
-	await rateLimit();
+	await rateLimit(options.signal);
 	const response = await request(`https://api.polyhaven.com/assets?t=${POLYHAVEN_TYPES[kind]}`, {
-		signal: options.signal,
+		signal: withTimeout(options.signal),
 		headers: { "User-Agent": USER_AGENT },
 	});
 	if (!response.ok) throw new Error(`Poly Haven search failed: HTTP ${response.status}`);
@@ -136,12 +136,38 @@ export async function searchReferenceSources(options: ReferenceSearchOptions): P
 const DOWNLOAD_HOSTS = new Set(["cdn.polyhaven.com", "dl.polyhaven.org", "ambientcg.com"]);
 const USER_AGENT = "pi-blender/0.1 (reference search; +https://github.com/luxuride-pi-extensions/pi-blender)";
 const MIN_SEARCH_INTERVAL_MS = 250;
+const REQUEST_TIMEOUT_MS = 30_000;
 let lastSearchAt = 0;
+let rateLimitChain: Promise<void> = Promise.resolve();
 
-async function rateLimit(): Promise<void> {
-	const wait = lastSearchAt + MIN_SEARCH_INTERVAL_MS - Date.now();
-	if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
-	lastSearchAt = Date.now();
+function withTimeout(signal?: AbortSignal): AbortSignal {
+	const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+function rateLimit(signal?: AbortSignal): Promise<void> {
+	const run = rateLimitChain.catch(() => undefined).then(async () => {
+		if (signal?.aborted) {
+			throw signal.reason instanceof Error ? signal.reason : new Error("Operation aborted.");
+		}
+		const wait = lastSearchAt + MIN_SEARCH_INTERVAL_MS - Date.now();
+		if (wait > 0) {
+			await new Promise<void>((resolve, reject) => {
+				const timer = setTimeout(() => {
+					signal?.removeEventListener("abort", onAbort);
+					resolve();
+				}, wait);
+				const onAbort = () => {
+					clearTimeout(timer);
+					reject(signal?.reason instanceof Error ? signal.reason : new Error("Operation aborted."));
+				};
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+		}
+		lastSearchAt = Date.now();
+	});
+	rateLimitChain = run;
+	return run;
 }
 const MAX_BYTES = 25 * 1024 * 1024;
 const IMAGE_TYPES: Record<string, string> = {
@@ -172,13 +198,19 @@ export async function downloadReferenceImage(
 		throw new Error(`Reference URL is not a URL: ${url}`);
 	}
 	if (parsed.protocol !== "https:") throw new Error("Reference downloads must use HTTPS.");
+	if (parsed.username || parsed.password) {
+		throw new Error("Reference download URLs must not contain embedded credentials.");
+	}
+	if (parsed.port !== "") {
+		throw new Error(`Reference downloads must use the default HTTPS port, not "${parsed.port}".`);
+	}
 	if (!DOWNLOAD_HOSTS.has(parsed.hostname)) {
 		throw new Error(
 			`Reference downloads are limited to CC0 hosts (${[...DOWNLOAD_HOSTS].join(", ")}); ${parsed.hostname} is not one.`,
 		);
 	}
 	const request = options.fetchImpl ?? fetch;
-	const response = await request(parsed, { signal: options.signal, redirect: "manual" });
+	const response = await request(parsed, { signal: withTimeout(options.signal), redirect: "manual" });
 	if (response.status >= 300 && response.status < 400) {
 		throw new Error(`Reference download redirected to ${response.headers.get("location") ?? "another URL"}; redirects are not followed.`);
 	}
@@ -187,8 +219,15 @@ export async function downloadReferenceImage(
 	if (declared > MAX_BYTES) {
 		throw new Error(`Reference image is ${declared} bytes; the limit is ${MAX_BYTES}.`);
 	}
-	const extension = IMAGE_TYPES[response.headers.get("content-type")?.split(";")[0] ?? ""] ?? extname(parsed.pathname);
-	if (!Object.values(IMAGE_TYPES).includes(extension)) {
+	const rawContentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
+	const rawExt = extname(parsed.pathname).toLowerCase();
+	const normalizedExt = rawExt === ".jpeg" ? ".jpg" : rawExt;
+	const extension = rawContentType
+		? IMAGE_TYPES[rawContentType]
+		: Object.values(IMAGE_TYPES).includes(normalizedExt)
+			? normalizedExt
+			: undefined;
+	if (!extension) {
 		throw new Error(`Reference download is not a supported image (content-type ${response.headers.get("content-type")}).`);
 	}
 	const chunks: Uint8Array[] = [];

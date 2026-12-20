@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getBridgeAssetsDir, getBlenderBridgeDir } from "../config.js";
-import { ensureLiveBridgeLaunched, isLiveBridgeAlive } from "../launch.js";
+import { ensureLiveBridgeLaunched, isBridgeLaunchInFlight, isLiveBridgeAlive, isWatchWindowAuthorized } from "../launch.js";
 import { isHeartbeatFresh, readHeartbeatBlendPath } from "./liveness.js";
 import type {
 	BlenderRenderViewSource,
@@ -21,6 +21,7 @@ import {
 	LIVE_BRIDGE_COLD_START_TIMEOUT_MS,
 	LIVE_BRIDGE_POLL_MS,
 	LIVE_BRIDGE_TIMEOUT_MS,
+	parseJsonBlock,
 	runBlenderProcess,
 } from "./utils.js";
 
@@ -149,11 +150,9 @@ async function runHeadlessBridgeRequest<T>(options: {
 		);
 	}
 
-	const start = result.stdout.indexOf("__PI_BLENDER_JSON_START__") + "__PI_BLENDER_JSON_START__".length;
-	const end = result.stdout.indexOf("__PI_BLENDER_JSON_END__");
 	let response: { ok: true; result: T } | { ok: false; error?: string; traceback?: string };
 	try {
-		response = JSON.parse(result.stdout.slice(start, end).trim()) as typeof response;
+		response = parseJsonBlock<typeof response>(result.stdout);
 	} catch (error) {
 		// A block that is present but unparseable is Blender's own JSON encoder
 		// failing on the result, not a request this code got wrong, so the raw
@@ -170,6 +169,9 @@ async function runHeadlessBridgeRequest<T>(options: {
 		// "no live VIEW_3D viewport" tells them to run /blender-watch, which is
 		// the only thing that can fix it.
 		throw new Error(`${response.error ?? `Headless "${requestType}" failed.`}${response.traceback ? `\n\n${response.traceback}` : ""}`);
+	}
+	if (response.result === undefined) {
+		throw new Error(`Headless "${requestType}" returned a success response with no result.`);
 	}
 	return response.result;
 }
@@ -200,11 +202,20 @@ export async function requestBridge<T>(options: {
 	cwd?: string;
 	label?: string;
 }): Promise<T> {
+	const requestType = String(options.payload.type ?? "");
+	const windowOnly = WINDOW_ONLY_REQUEST_TYPES.has(requestType);
 	if (isLiveBridgeAlive()) {
-		return await requestLiveBlenderBridge<T>(options);
+		try {
+			return await requestLiveBlenderBridge<T>(options);
+		} catch (error) {
+			if (!windowOnly && error instanceof NoWatchWindowError) {
+				return await runHeadlessBridgeRequest<T>(options);
+			}
+			throw error;
+		}
 	}
-	if (WINDOW_ONLY_REQUEST_TYPES.has(String(options.payload.type ?? ""))) {
-		throw new NoWatchWindowError(String(options.payload.type ?? "unknown"));
+	if (windowOnly) {
+		throw new NoWatchWindowError(requestType || "unknown");
 	}
 	return await runHeadlessBridgeRequest<T>(options);
 }
@@ -311,8 +322,11 @@ async function runLockedBridgeRequest<T>(options: {
 	// that there is no bridge. The error names the command, because "no live
 	// Blender" without a next step is the kind of dead end that reads as a bug.
 	if (!isLiveBridgeAlive()) {
+		if (!isWatchWindowAuthorized() || process.env.PI_BLENDER_NO_UI?.trim() === "1") {
+			throw new NoWatchWindowError(String(options.payload.type ?? "unknown"));
+		}
 		ensureLiveBridgeLaunched();
-		if (!isLiveBridgeAlive()) {
+		if (!isLiveBridgeAlive() && !isBridgeLaunchInFlight()) {
 			throw new NoWatchWindowError(String(options.payload.type ?? "unknown"));
 		}
 	}
@@ -346,15 +360,28 @@ async function runLockedBridgeRequest<T>(options: {
 	try {
 	while (Date.now() < deadline) {
 		if (await fileExists(responsePath)) {
-			const responseRaw = await readFile(responsePath, "utf-8");
+			let response: { ok: true; result: T } | { ok: false; error?: string; traceback?: string } | undefined;
+			let parseError: unknown;
+			for (let attempt = 0; attempt < 4; attempt += 1) {
+				try {
+					const responseRaw = await readFile(responsePath, "utf-8");
+					response = JSON.parse(responseRaw) as { ok: true; result: T } | { ok: false; error?: string; traceback?: string };
+					parseError = undefined;
+					break;
+				} catch (error) {
+					parseError = error;
+					if (error instanceof SyntaxError && attempt < 3) {
+						await delay(50, options.signal);
+						continue;
+					}
+					break;
+				}
+			}
 			await rm(responsePath, { force: true });
-			let response: { ok: true; result: T } | { ok: false; error?: string; traceback?: string };
-			try {
-				response = JSON.parse(responseRaw) as typeof response;
-			} catch (error) {
+			if (parseError !== undefined || response === undefined) {
 				throw new Error(
-					`Failed to parse live Blender bridge response (${requestPath}): ${
-						error instanceof Error ? error.message : String(error)
+					`Failed to parse live Blender bridge response (${responsePath}): ${
+						parseError instanceof Error ? parseError.message : String(parseError)
 					}`,
 				);
 			}

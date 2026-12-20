@@ -1,10 +1,11 @@
-import { copyFile, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, parse, resolve } from "node:path";
 import { getBlenderBridgeDir, getBlenderInstanceId } from "../config.js";
 import { isLiveBridgeAlive } from "../launch.js";
 import { checkLiveBlenderBlend, requestLiveBlenderOpenBlend } from "./bridge.js";
 import { parseLockHolderPid, pidIsRunning } from "./liveness.js";
-import { reclaimLockIfUnchanged } from "./lock-reclaim.js";
+import { publishLockAtomically, reclaimLockIfUnchanged } from "./lock-reclaim.js";
 import { assertWorkspaceOwnership, buildWorkspaceOwner, classifyWorkspaceOwner, describeLiveOwner } from "./ownership.js";
 import type { BlenderWorkspaceManifest, WorkspaceInitOptions, WorkspaceInitResult } from "./types.js";
 import {
@@ -83,10 +84,7 @@ async function recordCurrentWorkspace(workspacePath: string): Promise<void> {
 		const bridgeDir = getBlenderBridgeDir();
 		await mkdir(bridgeDir, { recursive: true });
 		const path = join(bridgeDir, CURRENT_WORKSPACE_FILE);
-		const temp = join(bridgeDir, `current-workspace.${process.pid}.tmp`);
-		// Atomic for the same reason instance.json is: a half-written record
-		// would parse as a path that does not exist, and the caller would report
-		// a workspace it then cannot open.
+		const temp = join(bridgeDir, `current-workspace.${process.pid}.${randomUUID()}.tmp`);
 		await writeFile(
 			temp,
 			JSON.stringify({ workspacePath, pid: process.pid, instanceId: getBlenderInstanceId(), updatedAt: nowIso() }),
@@ -188,56 +186,46 @@ async function acquireManifestLock(
 	const deadline = Date.now() + MANIFEST_LOCK_STALE_MS;
 
 	while (true) {
-		try {
-			// wx = exclusive create; EEXIST means another writer is mid-update.
-			const handle = await open(lockPath, "wx");
-			await handle.writeFile(JSON.stringify({ pid: process.pid, acquiredAt: nowIso() }), "utf-8");
+		const payload = JSON.stringify({ pid: process.pid, token: randomUUID(), acquiredAt: nowIso() });
+		const acquired = await publishLockAtomically(lockPath, payload);
+		if (acquired) {
 			return async () => {
-				await handle.close().catch(() => undefined);
-				await rm(lockPath, { force: true }).catch(() => undefined);
+				await reclaimLockIfUnchanged(lockPath, payload);
 			};
-		} catch (error) {
-			if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
-				throw error;
-			}
-
-			// Reclaim only a lock whose holder is CONFIRMED gone. A lock with a
-			// readable pid is never reclaimed on age, however long ago it was
-			// written: a mutate that outlasts MANIFEST_LOCK_STALE_MS would
-			// otherwise have its lock taken by a second writer, and the first
-			// writer's read-modify-write would then overwrite whatever landed in
-			// between. Age reclaims only the pre-pid format, where there is no pid
-			// to ask about.
-			let reclaimable = false;
-			let observed = "";
-			try {
-				const stats = await stat(lockPath);
-				observed = await readFile(lockPath, "utf-8");
-				const holderPid = parseLockHolderPid(observed);
-				reclaimable =
-					holderPid === null
-						? Date.now() - stats.mtimeMs > MANIFEST_LOCK_STALE_MS
-						: !pidIsRunning(holderPid);
-			} catch {
-				// Holder released between the failed create and this stat.
-				continue;
-			}
-			if (reclaimable) {
-				// Conditional, so a holder that released between the judgement and
-				// the unlink cannot have the fresh lock a third waiter wrote in
-				// that window deleted out from under it: two read-modify-write
-				// passes over one manifest is the corruption this lock prevents.
-				await reclaimLockIfUnchanged(lockPath, observed);
-				continue;
-			}
-
-			if (Date.now() >= deadline) {
-				throw new Error(
-					`Timed out waiting for the workspace manifest lock (${lockPath}). A writer is stuck mid-update; if no Blender work is running, delete that file and retry.`,
-				);
-			}
-			await delay(MANIFEST_LOCK_POLL_MS, options?.signal);
 		}
+
+		// Reclaim only a lock whose holder is CONFIRMED gone. A lock with a
+		// readable pid is never reclaimed on age, however long ago it was
+		// written: a mutate that outlasts MANIFEST_LOCK_STALE_MS would
+		// otherwise have its lock taken by a second writer, and the first
+		// writer's read-modify-write would then overwrite whatever landed in
+		// between. Age reclaims only the pre-pid format, where there is no pid
+		// to ask about.
+		let reclaimable = false;
+		let observed = "";
+		try {
+			const stats = await stat(lockPath);
+			observed = await readFile(lockPath, "utf-8");
+			const holderPid = parseLockHolderPid(observed);
+			reclaimable =
+				holderPid === null
+					? Date.now() - stats.mtimeMs > MANIFEST_LOCK_STALE_MS
+					: !pidIsRunning(holderPid);
+		} catch {
+			// Holder released between the failed create and this stat.
+			continue;
+		}
+		if (reclaimable) {
+			await reclaimLockIfUnchanged(lockPath, observed);
+			continue;
+		}
+
+		if (Date.now() >= deadline) {
+			throw new Error(
+				`Timed out waiting for the workspace manifest lock (${lockPath}). A writer is stuck mid-update; if no Blender work is running, delete that file and retry.`,
+			);
+		}
+		await delay(MANIFEST_LOCK_POLL_MS, options?.signal);
 	}
 }
 
@@ -290,9 +278,14 @@ export async function writeManifest(manifest: BlenderWorkspaceManifest): Promise
 	// Atomic publish: a plain writeFile can be observed half-written by a
 	// concurrent reader (or truncated by a crash), and the manifest is read
 	// before nearly every tool call.
-	const tempPath = `${manifest.manifestPath}.${process.pid}.tmp`;
+	const tempPath = `${manifest.manifestPath}.${process.pid}.${randomUUID()}.tmp`;
 	await writeFile(tempPath, JSON.stringify(manifest, null, 2), "utf-8");
-	await rename(tempPath, manifest.manifestPath);
+	try {
+		await rename(tempPath, manifest.manifestPath);
+	} catch (error) {
+		await rm(tempPath, { force: true }).catch(() => undefined);
+		throw error;
+	}
 }
 
 export async function ensureWorkspaceScriptExists(workspacePath: string): Promise<string> {
@@ -583,11 +576,21 @@ export async function loadWorkspaceManifest(cwd: string, workspace: string): Pro
 	if (liveness === "live") {
 		assertWorkspaceOwnership(manifest, await describeLiveOwner(manifest));
 	}
+	let result = manifest;
 	if (liveness === "dead" || liveness === "unknown") {
-		await claimWorkspace(manifest.manifestPath, manifest.blendPath);
+		result = await updateManifest(manifest.manifestPath, async (current) => {
+			const currentLiveness = await classifyWorkspaceOwner(current);
+			if (currentLiveness === "live") {
+				assertWorkspaceOwnership(current, await describeLiveOwner(current));
+			}
+			if (currentLiveness === "dead" || currentLiveness === "unknown") {
+				current.owner = buildWorkspaceOwner(current.blendPath);
+			}
+			return current;
+		});
 	}
 	await recordCurrentWorkspace(workspacePath);
-	return manifest;
+	return result;
 }
 
 /**

@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
-import { test } from "node:test";
+import { dirname, join } from "node:path";
+import { after, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { loadTs } from "./paths.mjs";
@@ -11,13 +11,23 @@ import { loadTs } from "./paths.mjs";
 const REPO = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const load = (name) => loadTs(join(REPO, name));
 
-if (!process.env.PI_MANAGER_CORE_DIR && existsSync("/home/lux/Projects/pi-manager-core")) {
-	process.env.PI_MANAGER_CORE_DIR = "/home/lux/Projects/pi-manager-core";
+if (!process.env.PI_MANAGER_CORE_DIR) {
+	for (const candidate of [
+		join(REPO, "..", "pi-manager-core"),
+		join(homedir(), "Projects", "pi-manager-core"),
+	]) {
+		if (existsSync(candidate)) {
+			process.env.PI_MANAGER_CORE_DIR = candidate;
+			break;
+		}
+	}
 }
 
-const BRIDGE_DIR = join(homedir(), ".cache", "pi-blender-nowindow-");
-mkdirSync(BRIDGE_DIR, { recursive: true });
-process.env.PI_BLENDER_BRIDGE_DIR = mkdtempSync(BRIDGE_DIR);
+const BRIDGE_PREFIX = join(homedir(), ".cache", "pi-blender-nowindow-");
+mkdirSync(dirname(BRIDGE_PREFIX), { recursive: true });
+const BRIDGE_DIR = mkdtempSync(BRIDGE_PREFIX);
+process.env.PI_BLENDER_BRIDGE_DIR = BRIDGE_DIR;
+after(() => rmSync(BRIDGE_DIR, { recursive: true, force: true }));
 
 const launch = await load("launch.ts");
 const workspace = await load("blender/workspace.ts");

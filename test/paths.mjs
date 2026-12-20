@@ -11,6 +11,7 @@
  * override; this one re-exports the result for the suite.
  */
 
+import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -59,6 +60,25 @@ function resolveBridgePackageDir() {
 		);
 	}
 	return found;
+}
+
+/** Blender as a runnable argv prefix (honoring BLENDER_PATH), or null when unavailable. */
+export function detectBlenderArgv() {
+	const configured = process.env.BLENDER_PATH?.trim();
+	const candidates = [];
+	if (configured) {
+		const argv = existsSync(configured) ? [configured] : configured.split(/\s+/).filter(Boolean);
+		if (argv.length > 0) candidates.push(argv);
+	}
+	candidates.push(["flatpak", "run", "org.blender.Blender"], ["blender"]);
+	for (const prefix of candidates) {
+		const probe = spawnSync(prefix[0], [...prefix.slice(1), "--version"], {
+			encoding: "utf8",
+			timeout: 60_000,
+		});
+		if (!probe.error && probe.status === 0) return prefix;
+	}
+	return null;
 }
 
 export const BRIDGE_DIR = resolveBridgePackageDir();

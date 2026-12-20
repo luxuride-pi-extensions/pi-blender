@@ -1,7 +1,8 @@
-import { copyFile, mkdir, readFile, stat, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { isLiveBridgeAlive } from "../launch.js";
-import { blenderBranchApply, blenderBranchRun } from "./branch.js";
+import { acquireApplyLock, blenderBranchApply, blenderBranchRun } from "./branch.js";
 import { copyBlendFile } from "./blend-storage.js";
 import { collectModuleOwnership, isComparableStateDigest, previousModuleGeneration } from "./generations.js";
 import { requestLiveBlenderExecutePython, requestLiveBlenderReloadBlend, requestLiveBlenderRender } from "./bridge.js";
@@ -427,24 +428,40 @@ async function runModuleInLiveBlender(options: ModuleRunOptions): Promise<Module
 	}
 
 	const checkpointPath = join(runDir, getModuleRunCheckpointName(iteration));
-	await copyBlendFile(manifest.blendPath, checkpointPath);
-	await pruneOldModuleRuns(manifest.workspacePath, moduleName, iteration);
-
-	const result = await requestLiveBlenderExecutePython({
-		blendPath: manifest.blendPath,
-		workspacePath: manifest.workspacePath,
-		iterationPath: runDir,
-		userScriptPath: effectiveScriptPath,
-		saveBeforePath: undefined,
-		saveAfter: true,
-		ownedObjects: ownership.objects,
-		ownedMaterials: ownership.materials,
-		label: `module:${moduleName}`,
-		timeoutMs: (options.timeoutSeconds ?? DEFAULT_MODULE_TIMEOUT_SECONDS) * 1000,
-		signal: options.signal,
-	});
-	if (result.exitCode !== 0) {
+	let iterationReleased = false;
+	const releaseOnce = async () => {
+		if (iterationReleased) return;
+		iterationReleased = true;
 		await releaseReservedIteration(manifest.manifestPath, iteration).catch(() => undefined);
+	};
+	const releaseApplyLock = await acquireApplyLock(manifest.manifestPath, { signal: options.signal }).catch(async (error) => {
+		await releaseOnce();
+		throw error;
+	});
+	let result: Awaited<ReturnType<typeof requestLiveBlenderExecutePython>>;
+	try {
+		await copyBlendFile(manifest.blendPath, checkpointPath);
+		result = await requestLiveBlenderExecutePython({
+			blendPath: manifest.blendPath,
+			workspacePath: manifest.workspacePath,
+			iterationPath: runDir,
+			userScriptPath: effectiveScriptPath,
+			saveBeforePath: undefined,
+			saveAfter: true,
+			ownedObjects: ownership.objects,
+			ownedMaterials: ownership.materials,
+			label: `module:${moduleName}`,
+			timeoutMs: (options.timeoutSeconds ?? DEFAULT_MODULE_TIMEOUT_SECONDS) * 1000,
+			signal: options.signal,
+		});
+	} catch (error) {
+		await releaseApplyLock();
+		await releaseOnce();
+		throw error;
+	}
+	await releaseApplyLock();
+	if (result.exitCode !== 0) {
+		await releaseOnce();
 		// Point at the script that actually ran (the preamble injection may
 		// have used the run-local copy, not the module source file).
 		throw new Error(
@@ -457,9 +474,13 @@ async function runModuleInLiveBlender(options: ModuleRunOptions): Promise<Module
 
 	let renderOutputPath: string | null = null;
 	let viewLabel = options.view ?? "active-camera";
+	const warnings = [...(liveCameraWarning(options) ?? [])];
 	if (options.render) {
 		let cameraName: string | undefined;
-		const savedView = options.view ? manifest.savedViews[options.view] : undefined;
+		const savedView =
+			options.view && Object.hasOwn(manifest.savedViews, options.view)
+				? manifest.savedViews[options.view]
+				: undefined;
 		if (savedView) {
 			cameraName = getSavedViewCameraObjectName(savedView) ?? undefined;
 		} else if (options.view && options.view !== "active-camera") {
@@ -470,24 +491,30 @@ async function runModuleInLiveBlender(options: ModuleRunOptions): Promise<Module
 			viewLabel = "active-camera";
 		}
 		const renderPath = join(moduleDir, RENDER_FILE);
-		const renderPayload = await requestLiveBlenderRender({
-			blendPath: manifest.blendPath,
-			cameraName,
-			outputPath: renderPath,
-			viewSource: "camera",
-			// A live module render is the material-preview the tool promises.
-			viewportShading: "material-preview",
-			resolution: options.resolution ?? DEFAULT_MODULE_RENDER_RESOLUTION,
-			samples: options.samples,
-			signal: options.signal,
-			timeoutMs: 360_000,
-		});
-		// Registered in the manifest below (together with the run record), like
-		// blender_render does, so the manager and critic can find the newest
-		// render for any iteration without guessing between iteration_XX/renders/
-		// and modules/<name>/.
-		renderOutputPath = renderPayload.outputPath;
+		try {
+			const renderPayload = await requestLiveBlenderRender({
+				blendPath: manifest.blendPath,
+				cameraName,
+				outputPath: renderPath,
+				viewSource: "camera",
+				// A live module render is the material-preview the tool promises.
+				viewportShading: "material-preview",
+				resolution: options.resolution ?? DEFAULT_MODULE_RENDER_RESOLUTION,
+				samples: options.samples,
+				signal: options.signal,
+				timeoutMs: 360_000,
+			});
+			renderOutputPath = renderPayload.outputPath;
+		} catch (error) {
+			// Script already saved model.blend; record the landed run and report
+			// the render failure rather than dropping the manifest record.
+			warnings.push(
+				`module script saved model.blend, but the live render failed: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		}
 	}
+
+	await pruneOldModuleRuns(manifest.workspacePath, moduleName, iteration);
 
 	const stateDigest = result.stateDigest ?? undefined;
 	// Publish success: iteration counter, run history, and render output all
@@ -515,7 +542,7 @@ async function runModuleInLiveBlender(options: ModuleRunOptions): Promise<Module
 		renderOutputPath,
 		changed: result.changed,
 		executionMode: "live-session",
-		warnings: liveCameraWarning(options),
+		warnings,
 		...(await compareWithPreviousDigest(options.cwd, options.workspace, moduleName, {
 			iteration,
 			sequence,
@@ -535,7 +562,8 @@ async function runModuleInLiveBlender(options: ModuleRunOptions): Promise<Module
  */
 export function pruneRevertedGenerations(
 	current: Pick<BlenderWorkspaceManifest, "moduleRuns" | "branchRuns">,
-	target: { name: string; sequence: number } | undefined,
+	target: { name: string; sequence?: number; iteration?: number } | undefined,
+	discarded?: Array<{ name: string; sequence?: number; iteration: number }>,
 ): void {
 	if (!target) return;
 	// Records written before `sequence` existed use the iteration they claimed;
@@ -543,12 +571,20 @@ export function pruneRevertedGenerations(
 	// iteration keeps the comparison the same instead of silently pruning or
 	// silently ignoring the record.
 	const sequence = (run: { sequence?: number; iteration: number }) => run.sequence ?? run.iteration;
-	current.moduleRuns = (current.moduleRuns ?? []).filter((run) => sequence(run) < target.sequence);
+	const targetSequence = target.sequence ?? target.iteration ?? Number.MAX_SAFE_INTEGER;
+	const discardedKeys = new Set(
+		(discarded ?? []).map((run) => `${run.name}#${sequence(run)}`),
+	);
+	current.moduleRuns = (current.moduleRuns ?? []).filter(
+		(run) => sequence(run) < targetSequence && !discardedKeys.has(`${run.name}#${sequence(run)}`),
+	);
 	// Not scoped to the target module: the checkpoint is a whole-file restore,
 	// so every module's applied generation at or after this point is gone, not
 	// just the one being reverted.
 	current.branchRuns = (current.branchRuns ?? []).filter(
-		(run) => sequence(run) < target.sequence || run.status !== "applied",
+		(run) =>
+			run.status !== "applied" ||
+			(sequence(run) < targetSequence && !discardedKeys.has(`${run.module}#${sequence(run)}`)),
 	);
 }
 
@@ -634,11 +670,12 @@ export function laterModuleRuns<
 	T extends { name: string; iteration: number; sequence?: number; at: string; viaBranchApply?: string },
 >(moduleRuns: T[], target: T | undefined, checkpointTakenAt: number, moduleName: string): T[] {
 	const sequence = (run: { sequence?: number; iteration: number }) => run.sequence ?? run.iteration;
+	const targetSequence = target ? sequence(target) : Number.MAX_SAFE_INTEGER;
 	const targetAt = target ? Date.parse(target.at) : Number.NEGATIVE_INFINITY;
 	return moduleRuns.filter(
 		(run) =>
 			run !== target &&
-			(sequence(run) > (target?.sequence ?? Number.MAX_SAFE_INTEGER) ||
+			(sequence(run) > targetSequence ||
 				(run.name !== moduleName && run.viaBranchApply && target?.viaBranchApply && Math.abs(Date.parse(run.at) - targetAt) < 1_000) ||
 				(run.name !== moduleName && Date.parse(run.at) > checkpointTakenAt)),
 	);
@@ -697,29 +734,23 @@ export async function blenderModuleRevert(options: ModuleRevertOptions): Promise
 		);
 	}
 
-	await copyFile(checkpointPath, manifest.blendPath);
+	const releaseApplyLock = await acquireApplyLock(manifest.manifestPath, { signal: options.signal });
+	try {
+		const tmpBlend = join(dirname(manifest.blendPath), `.model.blend.${process.pid}.${randomUUID()}.tmp`);
+		await copyFile(checkpointPath, tmpBlend);
+		try {
+			await rename(tmpBlend, manifest.blendPath);
+		} catch (error) {
+			await rm(tmpBlend, { force: true }).catch(() => undefined);
+			throw error;
+		}
 
-	// The blend content changed underneath the recorded history, so the history
-	// past this point is no longer an accurate description of model.blend.
-	// Merge under the manifest lock, and derive the surviving set from the runs
-	// on disk so a run that landed since this snapshot is not silently dropped.
-	// This runs whether or not a record was found, and the filter depends on
-	// which. With a target, its own record and everything after it no longer
-	// describe model.blend, so they are dropped. WITHOUT one, the only reason
-	// we got here is the legacy pre.blend path — there is no sequence to
-	// compare against, so keeping everything is the only non-destructive
-	// option: dropping the whole history would remove a later run's ability to
-	// revert itself, and the only durable record of it.
-	//
-	// The merge is against the state on disk, so a run that landed since this
-	// snapshot is filtered by the same rule rather than being clobbered.
-	await updateManifest(
-		manifest.manifestPath,
-		(current) => {
-			pruneRevertedGenerations(current, target);
-		},
-		{ signal: options.signal },
-	);
+		await updateManifest(manifest.manifestPath, (current) => {
+			pruneRevertedGenerations(current, target, laterRuns);
+		});
+	} finally {
+		await releaseApplyLock();
+	}
 
 	const warning = discardedLaterRuns.length > 0
 		? `This revert also discarded ${discardedLaterRuns.length} later module run(s): ${discardedLaterRuns.join(", ")}.`

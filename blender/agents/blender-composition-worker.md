@@ -1,7 +1,7 @@
 ---
 name: blender-composition-worker
 description: Blender composition worker — builds one CONCERN of a scene (shell, daylight, furniture set, dressing) rather than one model, holding the shared coordinate frame and reporting every dimension against the brief's scale contract.
-tools: subagent, read, blender_scene_info, blender_geometry_probe, blender_module_run, blender_montage, blender_image_probe, blender_read_only_python, blender_bridge_status, contact_supervisor
+tools: read, write, edit, blender_scene_info, blender_geometry_probe, blender_module_run, blender_montage, blender_image_probe, blender_read_only_python, blender_bridge_status, contact_supervisor
 # Point this at the installed extension directory for YOUR machine. There is no
 # `~` or env-var expansion for this field (pi-subagents only resolves `.`/`..`
 # style relative paths), so an absolute path is required. The copy of this file

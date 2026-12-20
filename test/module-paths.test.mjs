@@ -83,14 +83,14 @@ test("run directories are zero padded and the checkpoint matches its run", () =>
 test("the preamble hands the script the blend it will really be run against", () => {
 	const live = buildModuleScriptPreamble("/ws", "/ws/model.blend", "mug");
 	assert.match(live, new RegExp(MODULE_PREAMBLE_MARKER.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-	assert.match(live, /WORKSPACE_PATH = r"\/ws"/);
-	assert.match(live, /BLEND_PATH = r"\/ws\/model\.blend"/);
-	assert.match(live, /MODULE_NAME = r"mug"/);
+	assert.match(live, /WORKSPACE_PATH = "\/ws"/);
+	assert.match(live, /BLEND_PATH = "\/ws\/model\.blend"/);
+	assert.match(live, /MODULE_NAME = "mug"/);
 
 	// The branch runner passes its own blend, so a script that saves relative
 	// to BLEND_PATH lands in the file the branch actually owns.
 	const branch = buildModuleScriptPreamble("/ws", "/ws/modules/mug/branch.blend", "mug");
-	assert.match(branch, /BLEND_PATH = r"\/ws\/modules\/mug\/branch\.blend"/);
+	assert.match(branch, /BLEND_PATH = "\/ws\/modules\/mug\/branch\.blend"/);
 	assert.equal(live.split("\n").length, branch.split("\n").length);
 });
 

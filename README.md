@@ -90,8 +90,8 @@ extension ships its agent templates, so install them once from the installed
 copy:
 
 ```bash
-node scripts/install-agents.mjs            # dry run: print resolved paths
-node scripts/install-agents.mjs --write    # install into $PI_AGENT_DIR/agents
+node scripts/install-agents.mjs --check    # dry run: verify installed copies, write nothing
+node scripts/install-agents.mjs            # install into $PI_AGENT_DIR/agents (or: npm run install:agents)
 ```
 
 ### Requirements & Version Floor

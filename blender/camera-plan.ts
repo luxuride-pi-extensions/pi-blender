@@ -142,7 +142,9 @@ function sanitizePrevious(previous: ResolvedCameraPlan | undefined): ResolvedCam
 	if (!previous.shots.every((shot) => shot && typeof shot === "object" && Object.hasOwn(SHOT_LENS, shot.kind))) {
 		return undefined;
 	}
-	if (previous.distance !== undefined && !Number.isFinite(previous.distance)) return undefined;
+	if (previous.distance !== undefined && (!Number.isFinite(previous.distance) || previous.distance <= 0)) {
+		return undefined;
+	}
 	return previous;
 }
 
@@ -154,6 +156,15 @@ export function resolveCameraPlan(options: CameraPlanOptions): ResolvedCameraPla
 	if (!options.frontAxis) warnings.push('No frontAxis given; assuming "-Y". Declare it in the brief.');
 	if (options.profile && !Object.hasOwn(PROFILE_SHOTS, options.profile)) {
 		throw new Error(`Unknown camera profile: ${options.profile}`);
+	}
+	if (options.frontAxis && !Object.hasOwn(FRONT_VECTORS, options.frontAxis)) {
+		throw new Error(`Unknown frontAxis: ${options.frontAxis}. Use one of ${Object.keys(FRONT_VECTORS).join(", ")}.`);
+	}
+	if (options.frameSubject !== undefined && options.frameSubject !== "module" && options.frameSubject !== "apply") {
+		throw new Error(`Unknown frameSubject: ${options.frameSubject}. Use "module" or "apply".`);
+	}
+	if (options.distance !== undefined && (!Number.isFinite(options.distance) || options.distance <= 0)) {
+		throw new Error(`Invalid camera distance: ${options.distance}. Expected a finite number > 0.`);
 	}
 	const kinds = options.shots?.length ? options.shots : PROFILE_SHOTS[profile];
 	const shots = kinds.map((kind) => {
